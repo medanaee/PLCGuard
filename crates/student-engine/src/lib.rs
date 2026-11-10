@@ -1,0 +1,633 @@
+mod guard;
+pub mod fw;
+pub mod monitor;
+pub mod netwatch;
+pub mod offline;
+pub mod vpn;
+
+use plcguard_core::crypto::{normalise_room_code, room_matches, student_key, verify, HexBytes, Identity, Nonce16, PubKey};
+use plcguard_core::now_ms;
+use plcguard_core::protocol::*;
+use plcguard_core::wire::{read_frame, write_frame};
+use serde::Serialize;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::net::TcpStream;
+use tokio::sync::{broadcast, mpsc};
+use tokio::task::JoinHandle;
+use tokio::time::{sleep, timeout};
+
+#[derive(Clone, Debug, Default)]
+pub struct StudentConfig {
+    pub room_code: String,
+    pub student_id: String,
+    /// Extra TA addresses ("ip:port") besides mDNS discovery.
+    pub manual_addrs: Vec<String>,
+    pub app_ver: String,
+    /// Where offline-mode logs are kept.
+    pub data_dir: std::path::PathBuf,
+    /// Load testing only: no local monitors and no mDNS, just the TA connections and heartbeats.
+    pub light: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Default)]
+pub struct TaLink {
+    pub addr: String,
+    pub name: String,
+    pub connected: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Default)]
+pub struct UiState {
+    pub phase: String, // "waiting" | "pending" | "running" | "ended"
+    pub exam_name: String,
+    pub tas: Vec<TaLink>,
+    pub accepted: bool,
+    pub reject_reason: Option<String>,
+    pub violations: u64,
+    /// Some(reason) while the red overlay must be shown.
+    pub overlay: Option<String>,
+    pub last_violation: Option<String>,
+    pub offline_secs: u64,
+    pub finished: bool,
+    pub allowlist: Vec<String>,
+    /// "off" | "on" | "error" – the system firewall that confines this machine.
+    pub firewall: String,
+    pub firewall_error: Option<String>,
+    pub is_admin: bool,
+    /// Virtual machines / emulators currently running (empty = none).
+    pub vm: Vec<String>,
+    /// Offline mode: asked for, approved by a TA, running, what is still switched on, and the saved log.
+    pub offline_requested: bool,
+    pub offline_allowed: bool,
+    pub offline_active: bool,
+    pub offline_checks: Vec<String>,
+    pub offline_log_path: Option<String>,
+    /// Check made after the firewall came on: "" | "running" | "ok" | "failed".
+    pub selftest: String,
+    pub selftest_detail: Option<String>,
+    /// Signs of a VPN / proxy / tunnel currently active on this machine (empty = clean).
+    pub vpn: Vec<String>,
+    /// AI assistants / coding agents currently running (empty = none).
+    pub ai: Vec<String>,
+}
+
+type Sink = Arc<dyn Fn(UiState) + Send + Sync>;
+
+struct Shared {
+    cfg: StudentConfig,
+    key: [u8; 32],
+    sess: Identity,
+    session: String,
+    seq: AtomicU64,
+    ui: Mutex<UiState>,
+    sink: Sink,
+    root: Mutex<Option<PubKey>>,
+    exam_id: Mutex<Option<String>>,
+    spec: Mutex<Option<ExamSpec>>,
+    phase: Mutex<Phase>,
+    outbox: Mutex<VecDeque<Envelope>>,
+    tx: broadcast::Sender<Envelope>,
+    tas: Mutex<HashMap<String, TaLink>>,
+    ta_ips: Mutex<HashSet<IpAddr>>,
+    seen_cmds: Mutex<HashSet<String>>,
+    overlay_since: Mutex<Option<Instant>>,
+    offline_since: Mutex<Option<Instant>>,
+    ever_accepted: AtomicBool,
+    final_sent: AtomicBool,
+    stopping: AtomicBool,
+    fw: Mutex<Option<fw::Firewall>>,
+    fw_wanted: AtomicBool,
+    fw_rules: Mutex<fw::Rules>,
+    fw_since: Mutex<Option<Instant>>,
+    allowed: Arc<Mutex<monitor::AllowedIps>>,
+    offline_active: AtomicBool,
+    offline_log: Mutex<offline::Log>,
+    offline_started: Mutex<i64>,
+}
+
+impl Shared {
+    fn update_ui(&self, f: impl FnOnce(&mut UiState)) {
+        let snap = {
+            let mut u = self.ui.lock().unwrap_or_else(|e| e.into_inner());
+            f(&mut u);
+            u.clone()
+        };
+        (self.sink)(snap);
+    }
+
+    fn refresh_links(&self) {
+        let mut v: Vec<TaLink> = self.tas.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
+        v.sort_by(|a, b| a.addr.cmp(&b.addr));
+        self.update_ui(|u| u.tas = v);
+    }
+
+    fn connected_count(&self) -> usize {
+        self.tas.lock().unwrap_or_else(|e| e.into_inner()).values().filter(|t| t.connected).count()
+    }
+
+    fn send(&self, msg: StudentMsg, persist: bool) {
+        let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let env = Envelope::build(&self.key, &self.sess, &self.cfg.student_id, &self.session, seq, now_ms(), &msg, false);
+        if persist {
+            let mut o = self.outbox.lock().unwrap_or_else(|e| e.into_inner());
+            o.push_back(env.clone());
+            while o.len() > 20_000 {
+                o.pop_front();
+            }
+        }
+        let _ = self.tx.send(env);
+    }
+
+    fn set_overlay(&self, reason: Option<String>) {
+        *self.overlay_since.lock().unwrap_or_else(|e| e.into_inner()) = reason.as_ref().map(|_| Instant::now());
+        self.update_ui(|u| u.overlay = reason);
+    }
+
+    fn handle_auth(&self, a: Authored) {
+        let (Some(root), Some(exam)) = (*self.root.lock().unwrap_or_else(|e| e.into_inner()), self.exam_id.lock().unwrap_or_else(|e| e.into_inner()).clone()) else { return };
+        let Ok((_author, p)) = a.open(&root, Some(&exam)) else { return };
+        match p {
+            TaPayload::Spec(s) => {
+                let mut cur = self.spec.lock().unwrap_or_else(|e| e.into_inner());
+                if s.exam_id == exam && cur.as_ref().map_or(true, |c| s.version >= c.version) {
+                    let (n, l) = (s.name.clone(), s.allowlist.clone());
+                    *cur = Some(s);
+                    drop(cur);
+                    self.update_ui(|u| {
+                        u.exam_name = n;
+                        u.allowlist = l;
+                    });
+                }
+            }
+            TaPayload::State { phase, .. } => {
+                *self.phase.lock().unwrap_or_else(|e| e.into_inner()) = phase.clone();
+                let name = match phase {
+                    Phase::Pending => "pending",
+                    Phase::Running => "running",
+                    Phase::Ended => "ended",
+                };
+                self.update_ui(|u| u.phase = name.into());
+                if phase == Phase::Ended {
+                    // the exam is over: free the network again
+                    self.fw_wanted.store(false, Ordering::SeqCst);
+                    *self.fw.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    self.update_ui(|u| u.firewall = "off".into());
+                }
+                if phase == Phase::Ended && !self.final_sent.swap(true, Ordering::SeqCst) {
+                    let violations = self.ui.lock().unwrap_or_else(|e| e.into_inner()).violations;
+                    self.send(StudentMsg::FinalLog { total_conns: 0, violations, entries: vec![] }, true);
+                    self.update_ui(|u| {
+                        u.finished = true;
+                        u.overlay = None;
+                    });
+                }
+            }
+            TaPayload::ClearOverlay { cmd_id, student_id, ts_ms } => {
+                if (now_ms() - ts_ms).abs() > 10 * 60 * 1000 {
+                    return;
+                }
+                if student_id.as_deref().map_or(false, |s| s != self.cfg.student_id) {
+                    return;
+                }
+                if self.seen_cmds.lock().unwrap_or_else(|e| e.into_inner()).insert(cmd_id) {
+                    self.set_overlay(None);
+                }
+            }
+            TaPayload::OfflineGrant { cmd_id, student_id, allow, ts_ms } => {
+                if student_id == self.cfg.student_id && (now_ms() - ts_ms).abs() < 24 * 3600 * 1000 && self.seen_cmds.lock().unwrap_or_else(|e| e.into_inner()).insert(cmd_id) {
+                    self.update_ui(|u| u.offline_allowed = allow);
+                }
+            }
+            TaPayload::Verdict { student_id, session, accepted, reason } => {
+                if student_id == self.cfg.student_id && session == self.session {
+                    if accepted {
+                        self.ever_accepted.store(true, Ordering::SeqCst);
+                    }
+                    self.update_ui(|u| {
+                        u.accepted = accepted;
+                        u.reject_reason = if accepted { None } else { Some(reason) };
+                    });
+                }
+            }
+            TaPayload::Roster { .. } => {}
+        }
+    }
+}
+
+pub struct StudentEngine {
+    sh: Arc<Shared>,
+    tasks: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl StudentEngine {
+    pub fn start(cfg: StudentConfig, sink: Sink) -> Result<Self, String> {
+        if !valid_student_id(&cfg.student_id) {
+            return Err("شماره دانشجویی باید به شکل 81XXXXXXX باشد".into());
+        }
+        let key = student_key(&cfg.room_code, &cfg.student_id);
+        let (tx, _) = broadcast::channel(1024);
+        let sh = Arc::new(Shared {
+            key,
+            sess: Identity::generate(),
+            session: Nonce16::random().to_hex()[..16].to_string(),
+            seq: AtomicU64::new(0),
+            ui: Mutex::new(UiState { phase: "waiting".into(), ..Default::default() }),
+            sink,
+            root: Mutex::new(None),
+            exam_id: Mutex::new(None),
+            spec: Mutex::new(None),
+            phase: Mutex::new(Phase::Pending),
+            outbox: Mutex::new(VecDeque::new()),
+            tx,
+            tas: Mutex::new(HashMap::new()),
+            ta_ips: Mutex::new(HashSet::new()),
+            seen_cmds: Mutex::new(HashSet::new()),
+            overlay_since: Mutex::new(None),
+            offline_since: Mutex::new(None),
+            ever_accepted: AtomicBool::new(false),
+            final_sent: AtomicBool::new(false),
+            stopping: AtomicBool::new(false),
+            fw: Mutex::new(None),
+            fw_wanted: AtomicBool::new(false),
+            fw_rules: Mutex::new(fw::Rules::default()),
+            fw_since: Mutex::new(None),
+            allowed: Arc::new(Mutex::new(monitor::AllowedIps::default())),
+            offline_active: AtomicBool::new(false),
+            offline_log: Mutex::new(offline::Log::default()),
+            offline_started: Mutex::new(0),
+            cfg,
+        });
+        let eng = StudentEngine { sh: sh.clone(), tasks: Mutex::new(vec![]) };
+        let mut t = eng.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        sh.update_ui(|u| {
+            u.is_admin = fw::is_admin();
+            u.firewall = "off".into();
+        });
+        fw::cleanup_leftovers(); // anything a crashed earlier run left behind
+        t.push(tokio::spawn(link_manager(sh.clone())));
+        t.push(tokio::spawn(heartbeat_loop(sh.clone())));
+        t.push(tokio::spawn(offline_watch(sh.clone())));
+        if !sh.cfg.light {
+        t.push(tokio::spawn(guard::fw_loop(sh.clone())));
+        t.push(tokio::spawn(guard::fw_watch(sh.clone())));
+        t.push(tokio::spawn(guard::net_loop(sh.clone())));
+        t.push(tokio::spawn(guard::bypass_loop(sh.clone())));
+        t.push(tokio::spawn(guard::vm_loop(sh.clone())));
+        t.push(tokio::spawn(guard::resend_pending_logs(sh.clone())));
+        t.push(tokio::spawn(vpn_loop(sh.clone())));
+        t.push(tokio::spawn(ai_loop(sh.clone())));
+        }
+        drop(t);
+        Ok(eng)
+    }
+
+    pub fn state(&self) -> UiState {
+        self.sh.ui.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Self-test hook: behaves exactly as if the monitor had flagged a connection.
+    #[doc(hidden)]
+    pub fn inject_violation(&self, detail: &str) {
+        let sh = &self.sh;
+        sh.send(StudentMsg::Violation { ip: "203.0.113.9".into(), port: 443, process: "test".into(), pid: 0, detail: detail.into(), domain: String::new() }, true);
+        sh.update_ui(|u| {
+            u.violations += 1;
+            u.last_violation = Some(detail.into());
+            u.overlay = Some("site".into());
+        });
+    }
+
+    /// Best-effort "closing" notice, then stop everything.
+    pub async fn stop(&self) {
+        self.sh.stopping.store(true, Ordering::SeqCst);
+        self.sh.fw_wanted.store(false, Ordering::SeqCst);
+        *self.sh.fw.lock().unwrap_or_else(|e| e.into_inner()) = None; // dropping removes the filters
+        self.sh.send(StudentMsg::AppClosing, true);
+        sleep(Duration::from_millis(400)).await;
+        for h in self.tasks.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+            h.abort();
+        }
+    }
+}
+
+// ----------------------------------------------------------------- links
+
+async fn link_manager(sh: Arc<Shared>) {
+    let (addr_tx, mut addr_rx) = mpsc::unbounded_channel::<String>();
+    for a in &sh.cfg.manual_addrs {
+        let _ = addr_tx.send(a.clone());
+    }
+    if !sh.cfg.light {
+        discovery(sh.cfg.room_code.clone(), addr_tx);
+    }
+    let mut known: HashSet<String> = HashSet::new();
+    while let Some(a) = addr_rx.recv().await {
+        if known.insert(a.clone()) {
+            // the TA must stay reachable once the firewall is on
+            if let Ok(sa) = a.parse::<SocketAddr>() {
+                sh.ta_ips.lock().unwrap_or_else(|e| e.into_inner()).insert(sa.ip());
+            }
+            tokio::spawn(link_loop(sh.clone(), a));
+        }
+    }
+}
+
+fn discovery(room: String, out: mpsc::UnboundedSender<String>) {
+    use mdns_sd::{ServiceDaemon, ServiceEvent};
+    let want = normalise_room_code(&room).to_lowercase();
+    std::thread::spawn(move || {
+        let Ok(d) = ServiceDaemon::new() else { return };
+        let Ok(rx) = d.browse(MDNS_SERVICE) else { return };
+        while let Ok(ev) = rx.recv() {
+            if let ServiceEvent::ServiceResolved(info) = ev {
+                if info.get_property_val_str("rc").map(|s| s.to_lowercase()) != Some(want.clone()) {
+                    continue;
+                }
+                for ip in info.get_addresses_v4() {
+                    let _ = out.send(format!("{}:{}", ip, info.get_port()));
+                }
+            }
+        }
+    });
+}
+
+async fn link_loop(sh: Arc<Shared>, addr: String) {
+    loop {
+        if sh.stopping.load(Ordering::SeqCst) {
+            return;
+        }
+        let r = connect_once(&sh, &addr).await;
+        let err = r.err().map(|e| e.to_string());
+        {
+            let mut t = sh.tas.lock().unwrap_or_else(|e| e.into_inner());
+            let l = t.entry(addr.clone()).or_insert_with(|| TaLink { addr: addr.clone(), ..Default::default() });
+            l.connected = false;
+            l.error = err;
+        }
+        sh.refresh_links();
+        sleep(Duration::from_secs(4)).await;
+    }
+}
+
+fn bail<T>(m: &str) -> Result<T, Box<dyn std::error::Error + Send + Sync>> {
+    Err(m.into())
+}
+
+async fn connect_once(sh: &Arc<Shared>, addr: &str) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let stream = timeout(Duration::from_secs(5), TcpStream::connect(addr)).await??;
+    let _ = stream.set_nodelay(true);
+    if let Ok(sa) = addr.parse::<SocketAddr>() {
+        sh.ta_ips.lock().unwrap_or_else(|e| e.into_inner()).insert(sa.ip());
+    }
+    let (mut rd, mut wr) = stream.into_split();
+
+    let cn = Nonce16::random();
+    write_frame(&mut wr, &Frame::StudentHello { client_nonce: cn }).await?;
+    let f: Frame = timeout(Duration::from_secs(5), read_frame(&mut rd)).await??;
+    let Frame::ServerHello { root, exam_id, ta_cert, ta_nonce, proof, ta_key } = f else { return bail("پاسخ نامعتبر") };
+
+    if !room_matches(&sh.cfg.room_code, &root) {
+        return bail("کد اتاق با این TA نمی‌خواند");
+    }
+    let name = match ta_cert {
+        Some(c) => {
+            if c.signer != root {
+                return bail("گواهی TA معتبر نیست");
+            }
+            let cert: Cert = c.open(CTX_CERT)?;
+            if cert.pubkey != ta_key || cert.exam_id != exam_id {
+                return bail("گواهی TA معتبر نیست");
+            }
+            cert.name
+        }
+        None => {
+            if ta_key != root {
+                return bail("TA مرکزی معتبر نیست");
+            }
+            "مرکز".to_string()
+        }
+    };
+    verify(&ta_key, CTX_SRV, &proof_bytes(&cn, &ta_nonce), &proof)?;
+    // Pin the first valid root: a later TA with a different key is refused, even if its
+    // (short, 40-bit) fingerprint were somehow forged to match the room code.
+    {
+        let mut r = sh.root.lock().unwrap_or_else(|e| e.into_inner());
+        match *r {
+            Some(p) if p != root => return bail("کلید این TA با TAهای قبلی فرق دارد"),
+            _ => *r = Some(root),
+        }
+    }
+    *sh.exam_id.lock().unwrap_or_else(|e| e.into_inner()) = Some(exam_id);
+
+    // Subscribe before taking the outbox snapshot so nothing is lost.
+    let mut live = sh.tx.subscribe();
+    let hello = Envelope::build(
+        &sh.key,
+        &sh.sess,
+        &sh.cfg.student_id,
+        &sh.session,
+        0,
+        now_ms(),
+        &StudentMsg::Hello {
+            ta_nonce,
+            host: std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_default(),
+            os: std::env::consts::OS.into(),
+            app_ver: sh.cfg.app_ver.clone(),
+            privileged: fw::is_admin(),
+        },
+        true,
+    );
+    write_frame(&mut wr, &Frame::Env(hello)).await?;
+    let backlog: Vec<Envelope> = sh.outbox.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect();
+    let mut max_sent = 0u64;
+    for e in backlog {
+        max_sent = max_sent.max(e.seq);
+        write_frame(&mut wr, &Frame::Env(e)).await?;
+    }
+
+    {
+        let mut t = sh.tas.lock().unwrap_or_else(|e| e.into_inner());
+        t.insert(addr.to_string(), TaLink { addr: addr.into(), name, connected: true, error: None });
+    }
+    sh.refresh_links();
+
+    let (ftx, mut frx) = mpsc::channel::<Frame>(64);
+    let reader = tokio::spawn(async move {
+        while let Ok(f) = read_frame::<_, Frame>(&mut rd).await {
+            if ftx.send(f).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let result = loop {
+        tokio::select! {
+            f = frx.recv() => match f {
+                None => break bail("اتصال قطع شد"),
+                Some(Frame::Auth(a)) => sh.handle_auth(a),
+                Some(Frame::Ack { session, upto }) if session == sh.session => {
+                    let mut o = sh.outbox.lock().unwrap_or_else(|e| e.into_inner());
+                    while o.front().map_or(false, |e| e.seq <= upto) { o.pop_front(); }
+                }
+                Some(Frame::Err { msg }) => break bail(&msg),
+                Some(_) => {}
+            },
+            e = live.recv() => match e {
+                Ok(env) => {
+                    if env.seq > max_sent || env.seq == 0 {
+                        max_sent = max_sent.max(env.seq);
+                        if write_frame(&mut wr, &Frame::Env(env)).await.is_err() { break bail("نوشتن ناموفق"); }
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(_) => break bail("بسته شد"),
+            },
+        }
+    };
+    reader.abort();
+    result
+}
+
+// ------------------------------------------------------------ background
+
+async fn heartbeat_loop(sh: Arc<Shared>) {
+    loop {
+        let every = sh.spec.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(10, |s| s.heartbeat_s.max(1));
+        sleep(Duration::from_secs(every as u64)).await;
+        if sh.ui.lock().unwrap_or_else(|e| e.into_inner()).accepted {
+            let n = sh.connected_count() as u32;
+            sh.send(StudentMsg::Heartbeat { connections: n }, false);
+        }
+    }
+}
+
+async fn offline_watch(sh: Arc<Shared>) {
+    loop {
+        sleep(Duration::from_secs(1)).await;
+        if !sh.ever_accepted.load(Ordering::SeqCst) {
+            continue;
+        }
+        let grace = sh.spec.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(120, |s| s.grace_s) as u64;
+        let secs = if sh.connected_count() == 0 {
+            let mut o = sh.offline_since.lock().unwrap_or_else(|e| e.into_inner());
+            o.get_or_insert_with(Instant::now).elapsed().as_secs()
+        } else {
+            *sh.offline_since.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            0
+        };
+        sh.update_ui(|u| u.offline_secs = secs);
+        let running = *sh.phase.lock().unwrap_or_else(|e| e.into_inner()) == Phase::Running;
+        if running && secs > grace && !sh.offline_active.load(Ordering::SeqCst) && sh.ui.lock().unwrap_or_else(|e| e.into_inner()).overlay.is_none() {
+            sh.set_overlay(Some("offline".into()));
+            sh.send(StudentMsg::OverlayShown { reason: "offline".into() }, true);
+        }
+    }
+}
+
+
+fn raise(sh: &Arc<Shared>, process: &str, ip: &str, port: u16, pid: u32, detail: String, domain: String) {
+    if sh.offline_active.load(Ordering::SeqCst) {
+        sh.offline_log.lock().unwrap_or_else(|e| e.into_inner()).push(now_ms(), "event", &detail, false);
+    }
+    sh.send(StudentMsg::Violation { ip: ip.into(), port, process: process.into(), pid, detail: detail.clone(), domain }, true);
+    sh.update_ui(|u| {
+        u.violations += 1;
+        u.last_violation = Some(detail);
+        u.overlay = Some("site".into());
+    });
+    *sh.overlay_since.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+}
+
+/// A VPN / proxy / tunnel hides every destination. While one is active the student is told to
+/// close it (see `UiState::vpn`); during the exam its appearance – or its re-appearance after
+/// having been closed – is reported to the TAs as a violation.
+async fn vpn_loop(sh: Arc<Shared>) {
+    let mut reported: HashMap<String, Instant> = HashMap::new();
+    let mut prev: HashSet<String> = HashSet::new();
+    let mut had_vpn = false;
+    let mut cleared_since = false;
+    loop {
+        sleep(Duration::from_secs(4)).await;
+        let live = sh.ever_accepted.load(Ordering::SeqCst) && !sh.final_sent.load(Ordering::SeqCst);
+        if !live {
+            continue;
+        }
+        let list: Vec<String> =
+            sh.spec.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|s| s.vpn_procs.iter().map(|p| p.to_lowercase()).collect()).unwrap_or_else(|| default_vpn());
+        let found = tokio::task::spawn_blocking(move || vpn::detect(&list)).await.unwrap_or_default();
+        let now: HashSet<String> = found.iter().cloned().collect();
+        if now != prev {
+            let f = found.clone();
+            sh.update_ui(|u| u.vpn = f);
+        }
+        if now.is_empty() {
+            if had_vpn {
+                cleared_since = true;
+            }
+            reported.clear();
+            prev = now;
+            continue;
+        }
+        had_vpn = true;
+        if *sh.phase.lock().unwrap_or_else(|e| e.into_inner()) == Phase::Running {
+            let mut reraised = false;
+            for detail in &found {
+                let newly = !prev.contains(detail);
+                let due = reported.get(detail).map_or(true, |t| t.elapsed() > Duration::from_secs(60));
+                if newly || due {
+                    reported.insert(detail.clone(), Instant::now());
+                    let text = if cleared_since && newly { format!("VPN/پروکسی دوباره روشن شد: {detail}") } else { detail.clone() };
+                    raise(&sh, "vpn", "-", 0, 0, text, String::new());
+                    reraised = true;
+                }
+            }
+            if reraised {
+                cleared_since = false;
+            }
+        }
+        prev = now;
+    }
+}
+
+/// Running AI assistants / coding agents (Claude Code, Cursor, Antigravity, Ollama …).
+/// Shown to the student as "close it"; during the exam they are reported to the TAs.
+async fn ai_loop(sh: Arc<Shared>) {
+    let mut reported: HashMap<String, Instant> = HashMap::new();
+    let mut prev: HashSet<String> = HashSet::new();
+    loop {
+        sleep(Duration::from_secs(4)).await;
+        if !sh.ever_accepted.load(Ordering::SeqCst) || sh.final_sent.load(Ordering::SeqCst) {
+            continue;
+        }
+        let list: Vec<String> = sh
+            .spec
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|s| s.ai_procs.iter().map(|p| p.to_lowercase()).collect())
+            .unwrap_or_else(default_ai_procs);
+        let found = tokio::task::spawn_blocking(move || vpn::detect_ai(&list)).await.unwrap_or_default();
+        let now: HashSet<String> = found.iter().cloned().collect();
+        if now != prev {
+            let f = found.clone();
+            sh.update_ui(|u| u.ai = f);
+        }
+        if now.is_empty() {
+            reported.clear();
+        } else if *sh.phase.lock().unwrap_or_else(|e| e.into_inner()) == Phase::Running {
+            for detail in &found {
+                let newly = !prev.contains(detail);
+                if newly || reported.get(detail).map_or(true, |t| t.elapsed() > Duration::from_secs(60)) {
+                    reported.insert(detail.clone(), Instant::now());
+                    raise(&sh, "ai", "-", 0, 0, detail.clone(), String::new());
+                }
+            }
+        }
+        prev = now;
+    }
+}

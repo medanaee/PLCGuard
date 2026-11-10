@@ -1,0 +1,29 @@
+[package]
+name = "plcguard-student-engine"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+plcguard-core = { path = "../core" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+netstat2 = "0.11"
+sysinfo = "0.33"
+mdns-sd = "0.13"
+sha2 = "0.10"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.52"
+windows = { version = "0.58", features = [
+  "Win32_Foundation",
+  "Win32_NetworkManagement_WindowsFilteringPlatform",
+  "Win32_UI_Shell",
+  "Win32_Security",
+  "Win32_System_Rpc",
+  "Win32_Networking_WinSock",
+  "Win32_System_IO",
+] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

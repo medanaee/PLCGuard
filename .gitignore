@@ -1,0 +1,6 @@
+target/
+node_modules/
+dist/
+icon-src.png
+**/gen/schemas/
+apps/student/src-tauri/resources/

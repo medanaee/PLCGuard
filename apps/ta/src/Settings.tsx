@@ -1,0 +1,132 @@
+import { useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { useMutation } from "@tanstack/react-query";
+import { Download } from "lucide-react";
+import { Button, Card, CardContent, CardHeader, CardTitle, Input, Label, Textarea } from "@plcguard/ui";
+import { useStore, type Snapshot } from "./store";
+
+const lines = (s: string) => s.split(/[\n,]+/).map((x) => x.trim()).filter(Boolean);
+
+export function Settings({ s }: { s: Snapshot }) {
+  const [allow, setAllow] = useState(s.allowlist.join("\n"));
+  const [grace, setGrace] = useState(String(s.grace_s));
+  const [warn, setWarn] = useState(String(s.silence_warn_s));
+  const [tol, setTol] = useState(String(s.presence_tolerance_s));
+  const [roster, setRoster] = useState("");
+  const [peer, setPeer] = useState("");
+  const [msg, setMsg] = useState<string | null>(null);
+  const central = s.is_central;
+
+  const spec = useMutation({
+    mutationFn: () => invoke("update_spec", { allowlist: lines(allow), graceS: Number(grace) || 15, toleranceS: tol === "" ? 10 : Number(tol), warnS: Number(warn) || 10 }),
+    onSuccess: () => setMsg("برای همه‌ی TAها و دانشجوها ارسال شد"),
+    onError: (e) => setMsg(String(e)),
+  });
+  const rost = useMutation({
+    mutationFn: () => invoke<number>("set_roster", { text: roster }),
+    onSuccess: (n) => setMsg(`${n} دانشجو ثبت و بین TAها همگام شد`),
+    onError: (e) => setMsg(String(e)),
+  });
+  const decide = useMutation({ mutationFn: (v: { id: string; ok: boolean }) => invoke("decide_join", { taId: v.id, approve: v.ok }) });
+  const addPeer = useMutation({ mutationFn: () => invoke("add_peer", { addr: peer }) });
+  const exp = useMutation({
+    mutationFn: (kind: string) => invoke<string>("save_export", { kind }),
+    onSuccess: (p) => setMsg(`ذخیره شد: ${p}`),
+    onError: (e) => setMsg(String(e)),
+  });
+
+  return (
+    <div className="grid gap-3 lg:grid-cols-2">
+      {msg && <p className="num rounded-md border bg-card p-2 text-xs lg:col-span-2">{msg}</p>}
+
+      {s.pending.length > 0 && (
+        <Card className="border-warn lg:col-span-2">
+          <CardHeader><CardTitle>درخواست‌های عضویت TA</CardTitle></CardHeader>
+          <CardContent className="space-y-2">
+            {s.pending.map((p) => (
+              <div key={p.ta_id} className="flex items-center gap-2">
+                <span>{p.name}</span><span className="num text-xs text-muted-foreground">{p.ta_id}</span>
+                <Button size="sm" className="mr-auto" onClick={() => decide.mutate({ id: p.ta_id, ok: true })}>تأیید</Button>
+                <Button size="sm" variant="outline" onClick={() => decide.mutate({ id: p.ta_id, ok: false })}>رد</Button>
+              </div>
+            ))}
+          </CardContent>
+        </Card>
+      )}
+
+      <Card>
+        <CardHeader>
+          <CardTitle>سایت‌های مجاز</CardTitle>
+          {!central && <span className="text-xs text-muted-foreground">فقط TA مرکزی می‌تواند تغییر دهد</span>}
+        </CardHeader>
+        <CardContent className="space-y-3">
+          <div>
+            <Label>هر خط یک دامنه یا IP / شبکه (مثل 10.1.2.0/24). فقط این‌ها و TA باز می‌مانند.</Label>
+            <Textarea className="num" dir="ltr" rows={6} disabled={!central} value={allow} onChange={(e) => setAllow(e.target.value)} />
+          </div>
+          <div className="flex flex-wrap gap-4">
+            <div>
+              <Label>آنلاین تا … ثانیه بی‌خبری (پیش‌فرض ۱۰) — بعدش «سکوت» (نارنجی)</Label>
+              <Input className="num w-28" dir="ltr" disabled={!central} value={warn} onChange={(e) => setWarn(e.target.value.replace(/\D/g, ""))} />
+            </div>
+            <div>
+              <Label>قرمز شدن بعد از … ثانیه بی‌خبری (پیش‌فرض ۱۵) — «مشکوک (قطع)» و حاشیه‌ی قرمز روی لپ‌تاپ دانشجو</Label>
+              <Input className="num w-28" dir="ltr" disabled={!central} value={grace} onChange={(e) => setGrace(e.target.value.replace(/\D/g, ""))} />
+            </div>
+          </div>
+          <div>
+            <Label>تحمل غیبت کوتاه (ثانیه) — بسته بودن برنامه، سکوت یا خاموشی فایروال کوتاه‌تر از این در حضور و غیبت نادیده گرفته می‌شود (پیش‌فرض ۱۰). با تغییر آن، حضور کل آزمون دوباره حساب می‌شود.</Label>
+            <Input className="num w-28" dir="ltr" disabled={!central} value={tol} onChange={(e) => setTol(e.target.value.replace(/\D/g, ""))} />
+          </div>
+          {central && <Button onClick={() => spec.mutate()}>اعمال برای همه</Button>}
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader><CardTitle>لیست دانشجوها</CardTitle><span className="num text-xs text-muted-foreground">{s.roster_count} نفر</span></CardHeader>
+        <CardContent className="space-y-2">
+          {central ? (
+            <>
+              <Textarea className="num" dir="ltr" rows={7} placeholder={"810101234,علی رضایی\n810101235,سارا احمدی"} value={roster} onChange={(e) => setRoster(e.target.value)} />
+              <Button disabled={!roster.trim() || s.phase === "ended"} onClick={() => rost.mutate()}>ثبت و همگام‌سازی</Button>
+            </>
+          ) : (
+            <p className="text-xs text-muted-foreground">لیست از TA مرکزی همگام می‌شود.</p>
+          )}
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader><CardTitle>TAهای متصل</CardTitle></CardHeader>
+        <CardContent className="space-y-2">
+          {s.peers.length === 0 && <p className="text-xs text-muted-foreground">TA دیگری متصل نیست.</p>}
+          {s.peers.map((p) => (
+            <div key={p.ta_id} className="flex items-center gap-2 text-xs"><span className="size-2 rounded-full bg-ok" /><span>{p.name}</span><span className="num mr-auto text-muted-foreground">{p.addr}</span></div>
+          ))}
+          <div className="flex gap-2">
+            <Input className="num" dir="ltr" placeholder="ip:port (اتصال دستی)" value={peer} onChange={(e) => setPeer(e.target.value)} />
+            <Button variant="outline" disabled={!peer.trim()} onClick={() => addPeer.mutate()}>اتصال</Button>
+          </div>
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader><CardTitle>خروجی</CardTitle></CardHeader>
+        <CardContent className="flex flex-wrap gap-2">
+          <Button
+            variant="danger"
+            className="mr-auto order-last"
+            onClick={() =>
+              confirm("خروج از این آزمون؟ کلیدها، لیست دانشجوها و همه رویدادهای این دستگاه پاک می‌شود (پیش‌فرض‌های ذخیره‌شده می‌مانند). اول خروجی CSV بگیرید.") &&
+              invoke("reset_exam").then(async () => useStore.getState().setSnap(await invoke("get_snapshot")))
+            }
+          >
+            خروج و پاک‌کردن آزمون
+          </Button>
+          <Button variant="outline" onClick={() => exp.mutate("summary")}><Download className="size-3.5" /> خلاصه دانشجوها (CSV)</Button>
+          <Button variant="outline" onClick={() => exp.mutate("events")}><Download className="size-3.5" /> همه رویدادها (CSV)</Button>
+        </CardContent>
+      </Card>
+    </div>
+  );
+}

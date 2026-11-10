@@ -1,0 +1,10 @@
+{
+  "name": "plcguard",
+  "private": true,
+  "scripts": {
+    "student": "pnpm --filter @plcguard/student tauri dev",
+    "ta": "pnpm --filter @plcguard/ta tauri dev",
+    "build:student": "pnpm --filter @plcguard/student tauri build",
+    "build:ta": "pnpm --filter @plcguard/ta tauri build"
+  }
+}

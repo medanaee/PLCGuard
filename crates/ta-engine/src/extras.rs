@@ -1,0 +1,266 @@
+//! Exam creation / settings, the saved list of allowed sites, offline mode, and per-student details.
+
+use super::*;
+use plcguard_core::crypto::student_key;
+use plcguard_student_engine::offline;
+
+fn lib_now() -> i64 {
+    now_ms().max(2) // never collide with the factory-default timestamp (1)
+}
+
+impl TaEngine {
+    /// Central only: generates the exam root key and returns the room code.
+    pub fn create_exam(&self, name: &str, ta_name: &str, allowlist: Vec<String>, room_prefix: &str) -> R<String> {
+        if self.inn.exam().is_some() {
+            return Err("آزمون قبلاً تنظیم شده است".into());
+        }
+        let allowlist = Lists { allowlist, ..Default::default() }.cleaned().allowlist;
+        if allowlist.is_empty() {
+            return Err("حداقل یک سایت مجاز لازم است".into());
+        }
+        let root = Identity::generate_with_room_prefix(room_prefix).map_err(|e| e.to_string())?;
+        let ex = Exam {
+            exam_id: plcguard_core::crypto::Nonce12::random().to_hex(),
+            root: root.pubkey(),
+            room: room_code(&root.pubkey()),
+            signer: Signer::Root(root),
+            is_central: true,
+            ta_id: "central".into(),
+            ta_name: if ta_name.is_empty() { "مرکز".into() } else { ta_name.into() },
+        };
+        self.inn.persist_exam(&ex);
+        *self.inn.exam.lock().unwrap_or_else(|e| e.into_inner()) = Some(ex.clone());
+        let b = Lists::builtin();
+        let spec = ExamSpec {
+            exam_id: ex.exam_id.clone(),
+            name: name.into(),
+            allowlist,
+            ignore_procs: vec![],
+            heartbeat_s: 3,
+            silence_warn_s: 10, // online up to here
+            grace_s: 15,        // red from here on
+            browser_procs: b.browsers,
+            blocked_domains: vec![],
+            vpn_procs: b.vpn,
+            infra_domains: vec![],
+            ai_procs: b.ai,
+            vm_procs: default_vm_procs(),
+            presence_tolerance_s: default_presence_tolerance(),
+            version: 1,
+        };
+        self.publish(&ex, TaPayload::Spec(spec));
+        self.publish(&ex, TaPayload::State { version: 1, phase: Phase::Pending, start_ms: None, end_ms: None });
+        let room = ex.room.clone();
+        self.inn.activate(ex);
+        Ok(room)
+    }
+
+    /// Central only: the allowed sites and the outage tolerance, for everyone.
+    pub fn update_spec(&self, allowlist: Vec<String>, grace_s: u32, tolerance_s: u32, warn_s: u32) -> R<()> {
+        let ex = self.central()?;
+        let allowlist = Lists { allowlist, ..Default::default() }.cleaned().allowlist;
+        if allowlist.is_empty() {
+            return Err("حداقل یک سایت مجاز لازم است".into());
+        }
+        let mut s = self.inn.spec.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(s, _)| s.clone()).ok_or("spec")?;
+        s.allowlist = allowlist;
+        s.silence_warn_s = warn_s.clamp(5, 600);
+        s.grace_s = grace_s.max(s.silence_warn_s + 5);
+        s.presence_tolerance_s = tolerance_s.min(600);
+        s.version += 1;
+        self.publish(&ex, TaPayload::Spec(s));
+        Ok(())
+    }
+
+    // ---- saved default list of allowed sites (survives exams; merged between TAs)
+
+    pub fn default_allowlist(&self) -> Vec<String> {
+        let st = self.inn.store.lock().unwrap_or_else(|e| e.into_inner());
+        st.lib_seed(&Lists::builtin());
+        st.lib_lists().allowlist
+    }
+
+    /// Saves `list` as the default allowed sites: additions and removals are shared with the other TAs.
+    /// Returns how many entries changed.
+    pub fn save_default_allowlist(&self, list: Vec<String>) -> usize {
+        let want = Lists { allowlist: list, ..Default::default() }.cleaned().allowlist;
+        let now = lib_now();
+        let mut changed = vec![];
+        {
+            let st = self.inn.store.lock().unwrap_or_else(|e| e.into_inner());
+            st.lib_seed(&Lists::builtin());
+            let have = st.lib_lists().allowlist;
+            for v in want.iter().filter(|v| !have.contains(v)) {
+                changed.push(LibEntry { list: "allowlist".into(), value: v.clone(), present: true, ts: now });
+            }
+            for v in have.iter().filter(|v| !want.contains(v)) {
+                changed.push(LibEntry { list: "allowlist".into(), value: v.clone(), present: false, ts: now });
+            }
+            for e in &changed {
+                st.lib_apply(e);
+            }
+        }
+        let n = changed.len();
+        if n > 0 {
+            let _ = self.inn.lib_tx.send(changed);
+        }
+        n
+    }
+
+    // ---- offline mode
+
+    /// Any TA: lets one student take the exam offline (or withdraws it).
+    pub fn grant_offline(&self, student: &str, allow: bool) -> R<()> {
+        let ex = self.inn.exam().ok_or("آزمونی تنظیم نشده")?;
+        let p = TaPayload::OfflineGrant {
+            cmd_id: plcguard_core::crypto::Nonce12::random().to_hex(),
+            student_id: student.into(),
+            allow,
+            ts_ms: now_ms(),
+        };
+        self.publish(&ex, p);
+        Ok(())
+    }
+
+    /// Decrypts the student's latest offline log and returns it as CSV (with the result of the chain check).
+    pub fn offline_log_csv(&self, student: &str) -> R<String> {
+        let ex = self.inn.exam().ok_or("آزمونی تنظیم نشده")?;
+        let evs = self.inn.store.lock().unwrap_or_else(|e| e.into_inner()).student_events(student);
+        let rec = evs.iter().rev().find(|e| e.kind == "offline_log").ok_or("لاگ آفلاینی از این دانشجو نرسیده است")?;
+        let hex = rec.data.get("blob").and_then(|v| v.as_str()).ok_or("لاگ خراب است")?;
+        let blob = data_encoding::HEXLOWER.decode(hex.as_bytes()).map_err(|e| e.to_string())?;
+        let key = student_key(&ex.room, student);
+        let log = offline::open_log(&key, &blob).ok_or("رمزگشایی ناموفق (کلید یا فایل نامعتبر)")?;
+        let ok = offline::verify_chain(&log.entries);
+        let mut out = String::from("\u{feff}");
+        out.push_str(&format!("student,{},session,{},started,{},ended,{},chain_ok,{}\n", log.student_id, log.session, log.started_ms, log.ended_ms, ok));
+        out.push_str("time_ms,kind,network_on,detail\n");
+        for e in &log.entries {
+            out.push_str(&format!("{},{},{},\"{}\"\n", e.ts_ms, e.kind, e.online, e.detail.replace('"', "\"\"")));
+        }
+        Ok(out)
+    }
+
+    /// Everything the student page needs.
+    pub fn student_detail(&self, student: &str) -> StudentDetail {
+        let evs = self.inn.store.lock().unwrap_or_else(|e| e.into_inner()).student_events(student);
+        let now = now_ms();
+        let (start_ms, end_ms) = {
+            let s = self.inn.state.lock().unwrap_or_else(|e| e.into_inner());
+            (s.start_ms, s.end_ms)
+        };
+        let tol_ms = self.inn.presence_tol_ms();
+        let from = start_ms.unwrap_or(now);
+        let to = end_ms.unwrap_or(now);
+
+        // presence = union of the stretches reported by all TAs (+ the one in progress)
+        let mut iv: Vec<(i64, i64)> = evs
+            .iter()
+            .filter(|e| e.kind == "presence")
+            .filter_map(|e| Some((e.data.get("s")?.as_i64()?, e.data.get("e")?.as_i64()?)))
+            .collect();
+        let (granted, requested, fw, selftest) = {
+            let g = self.inn.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            match g.get(student) {
+                Some(rt) => {
+                    if rt.chunk_start_ms > 0 {
+                        iv.push((rt.chunk_start_ms, rt.last_seen_ms.max(rt.chunk_start_ms)));
+                    }
+                    (rt.offline_granted, rt.offline_requested, rt.firewall, rt.selftest)
+                }
+                None => (false, false, None, None),
+            }
+        };
+        iv.sort();
+        let mut present: Vec<(i64, i64)> = vec![];
+        for (s, e) in iv {
+            let s = s.max(from);
+            let e = e.min(to).max(s);
+            match present.last_mut() {
+                Some(last) if s - last.1 <= tol_ms => last.1 = last.1.max(e),
+                _ => present.push((s, e)),
+            }
+        }
+        let present_ms: i64 = present.iter().map(|(s, e)| e - s).sum();
+        let total_ms = (to - from).max(1);
+
+        let events = evs
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.kind.as_str(),
+                    "violation" | "overlay" | "app_closing" | "gap_long" | "gap_short" | "hello" | "final_log" | "firewall" | "offline_request" | "offline_log" | "netchange"
+                )
+            })
+            .map(|e| EventView {
+                ts_ms: e.ts_ms,
+                kind: e.kind.clone(),
+                process: e.data.get("process").and_then(|v| v.as_str()).unwrap_or("").into(),
+                detail: e.data.get("detail").and_then(|v| v.as_str()).or_else(|| e.data.get("reason").and_then(|v| v.as_str())).unwrap_or("").into(),
+                ms: e.data.get("ms").and_then(|v| v.as_i64()).unwrap_or(0),
+                ok: e.data.get("active").and_then(|v| v.as_bool()).or_else(|| e.data.get("passed").and_then(|v| v.as_bool())),
+            })
+            .collect();
+        let name = self
+            .inn
+            .roster
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .1
+            .iter()
+            .find(|r| r.id == student)
+            .map(|r| r.name.clone())
+            .unwrap_or_default();
+        StudentDetail {
+            id: student.into(),
+            name,
+            from_ms: from,
+            to_ms: to,
+            running: end_ms.is_none() && start_ms.is_some(),
+            present,
+            present_pct: (present_ms as f64 / total_ms as f64 * 100.0).round(),
+            tolerance_s: (tol_ms / 1000) as u32,
+            events,
+            selftest: match selftest { Some(true) => "ok", Some(false) => "failed", None => "unknown" }.into(),
+            offline_granted: granted,
+            offline_requested: requested,
+            has_offline_log: evs.iter().any(|e| e.kind == "offline_log"),
+            firewall: match fw {
+                Some(true) => "on",
+                Some(false) => "off",
+                None => "unknown",
+            }
+            .into(),
+        }
+    }
+}
+
+#[derive(Clone, Serialize)]
+pub struct EventView {
+    pub ts_ms: i64,
+    pub kind: String,
+    pub process: String,
+    pub detail: String,
+    pub ms: i64,
+    /// firewall events: switched on (true) / off (false); self-test: passed or not
+    pub ok: Option<bool>,
+}
+
+#[derive(Clone, Serialize)]
+pub struct StudentDetail {
+    pub id: String,
+    pub name: String,
+    pub from_ms: i64,
+    pub to_ms: i64,
+    pub running: bool,
+    /// Stretches (start, end) during which the student was present.
+    pub present: Vec<(i64, i64)>,
+    pub present_pct: f64,
+    pub tolerance_s: u32,
+    pub events: Vec<EventView>,
+    pub offline_granted: bool,
+    pub offline_requested: bool,
+    pub has_offline_log: bool,
+    pub firewall: String,
+    pub selftest: String,
+}

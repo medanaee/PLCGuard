@@ -1,0 +1,225 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use plcguard_student_engine::{StudentConfig, StudentEngine, UiState};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
+
+#[derive(Default)]
+struct App {
+    engine: Mutex<Option<Arc<StudentEngine>>>,
+}
+
+static OVERLAY_ON: AtomicBool = AtomicBool::new(false);
+static VPN_ON: AtomicBool = AtomicBool::new(false);
+
+/// Show / hide the full-screen, click-through red frame.
+fn sync_overlay(app: &AppHandle, on: bool) {
+    if OVERLAY_ON.swap(on, Ordering::SeqCst) == on {
+        return;
+    }
+    let a = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if !on {
+            if let Some(w) = a.get_webview_window("overlay") {
+                let _ = w.close();
+            }
+            return;
+        }
+        if a.get_webview_window("overlay").is_some() {
+            return;
+        }
+        let mut b = WebviewWindowBuilder::new(&a, "overlay", WebviewUrl::App("overlay.html".into()))
+            .transparent(true)
+            .decorations(false)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .resizable(false)
+            .shadow(false)
+            .focused(false)
+            .visible_on_all_workspaces(true);
+        if let Ok(Some(m)) = a.primary_monitor() {
+            let sf = m.scale_factor();
+            let p = m.position().to_logical::<f64>(sf);
+            let s = m.size().to_logical::<f64>(sf);
+            b = b.position(p.x, p.y).inner_size(s.width, s.height);
+        }
+        if let Ok(w) = b.build() {
+            let _ = w.set_ignore_cursor_events(true);
+            let _ = w.set_always_on_top(true);
+        }
+    });
+}
+
+#[tauri::command]
+async fn start_session(app: AppHandle, st: State<'_, App>, room_code: String, student_id: String, manual: Vec<String>) -> Result<(), String> {
+    if st.engine.lock().unwrap().is_some() {
+        return Err("قبلاً شروع شده است".into());
+    }
+    let manual = manual
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|s| if s.contains(':') { s } else { format!("{s}:47820") })
+        .collect();
+    let a = app.clone();
+    let sink: Arc<dyn Fn(UiState) + Send + Sync> = Arc::new(move |s: UiState| {
+        sync_overlay(&a, s.overlay.is_some());
+        // A VPN switching on pulls the main window to the front until it is closed again.
+        let vpn_on = !s.vpn.is_empty() || !s.ai.is_empty() || !s.vm.is_empty();
+        if VPN_ON.swap(vpn_on, Ordering::SeqCst) != vpn_on {
+            let a2 = a.clone();
+            let _ = a.run_on_main_thread(move || {
+                if let Some(w) = a2.get_webview_window("main") {
+                    if vpn_on {
+                        let _ = w.unminimize();
+                        let _ = w.show();
+                        let _ = w.set_focus();
+                    }
+                    let _ = w.set_always_on_top(vpn_on);
+                }
+            });
+        }
+        let _ = a.emit("student-state", &s);
+    });
+    let eng = StudentEngine::start(
+        StudentConfig {
+            room_code,
+            student_id,
+            manual_addrs: manual,
+            app_ver: env!("CARGO_PKG_VERSION").into(),
+            data_dir: app.path().app_data_dir().map_err(|e| e.to_string())?,
+            light: false,
+        },
+        sink,
+    )?;
+    *st.engine.lock().unwrap() = Some(Arc::new(eng));
+    Ok(())
+}
+
+#[tauri::command]
+fn get_state(st: State<'_, App>) -> Option<UiState> {
+    st.engine.lock().unwrap().as_ref().map(|e| e.state())
+}
+
+
+#[derive(serde::Serialize)]
+struct Findings {
+    vpn: Vec<String>,
+    ai: Vec<String>,
+    vm: Vec<String>,
+}
+
+/// VPN/proxy, AI-app and virtual-machine signs right now (first screen, before a session exists).
+#[tauri::command]
+async fn vpn_status() -> Findings {
+    tauri::async_runtime::spawn_blocking(|| {
+        use plcguard_core::protocol::{default_ai_procs, default_vm_procs, default_vpn};
+        use plcguard_student_engine::vpn;
+        Findings { vpn: vpn::detect(&default_vpn()), ai: vpn::detect_ai(&default_ai_procs()), vm: vpn::detect_vm(&default_vm_procs()) }
+    })
+    .await
+    .unwrap_or(Findings { vpn: vec![], ai: vec![], vm: vec![] })
+}
+
+fn engine(st: &State<'_, App>) -> Result<Arc<StudentEngine>, String> {
+    st.engine.lock().unwrap().clone().ok_or_else(|| "جلسه شروع نشده است".to_string())
+}
+
+/// Switches the system firewall on: everything blocked except the TAs and the allowed sites.
+#[tauri::command]
+async fn enable_firewall(st: State<'_, App>) -> Result<(), String> {
+    engine(&st)?.enable_firewall().await
+}
+
+/// Re-runs the check made after the firewall came on.
+#[tauri::command]
+async fn run_selftest(st: State<'_, App>) -> Result<(), String> {
+    engine(&st)?.run_selftest().await
+}
+
+#[tauri::command]
+fn request_offline(st: State<'_, App>, reason: String) -> Result<(), String> {
+    engine(&st)?.request_offline(&reason);
+    Ok(())
+}
+
+#[tauri::command]
+fn start_offline(st: State<'_, App>) -> Result<(), String> {
+    engine(&st)?.start_offline()
+}
+
+#[tauri::command]
+fn finish_offline(st: State<'_, App>) -> Result<String, String> {
+    engine(&st)?.finish_offline()
+}
+
+/// Restart this app with administrator/root rights (needed for precise packet capture).
+#[tauri::command]
+async fn relaunch_elevated(app: AppHandle, st: State<'_, App>) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let eng = st.engine.lock().unwrap().clone();
+    if let Some(e) = eng {
+        e.stop().await;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("powershell")
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &format!("Start-Process -FilePath '{}' -Verb RunAs", exe.display())])
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let script = format!("do shell script \"'{}' >/dev/null 2>&1 &\" with administrator privileges", exe.display());
+        std::process::Command::new("osascript").args(["-e", &script]).spawn().map_err(|e| e.to_string())?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let var = |k: &str| format!("{k}={}", std::env::var(k).unwrap_or_default());
+        std::process::Command::new("pkexec")
+            .arg("env")
+            .args([var("DISPLAY"), var("XAUTHORITY"), var("WAYLAND_DISPLAY"), var("XDG_RUNTIME_DIR"), "GDK_BACKEND=x11".to_string()])
+            .arg(&exe)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    app.exit(0);
+    Ok(())
+}
+fn main() {
+    // helper modes of the same executable (never open a window)
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(i) = args.iter().position(|a| a == "--fw-watchdog") {
+        // Linux/macOS: removes the firewall rules if the app dies
+        plcguard_student_engine::fw::run_watchdog(args.get(i + 1).and_then(|p| p.parse().ok()).unwrap_or(0));
+        return;
+    }
+    if args.iter().any(|a| a == "--fw-cleanup") {
+        plcguard_student_engine::fw::cleanup_leftovers(); // manual escape hatch
+        return;
+    }
+    tauri::Builder::default()
+        .manage(App::default())
+        .invoke_handler(tauri::generate_handler![start_session, get_state, relaunch_elevated, vpn_status, enable_firewall, run_selftest, request_offline, start_offline, finish_offline])
+        .on_window_event(|window, event| {
+            if window.label() != "main" {
+                return;
+            }
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let app = window.app_handle().clone();
+                let eng = app.state::<App>().engine.lock().unwrap().clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Some(e) = eng {
+                        e.stop().await; // tells the TAs the app was closed
+                    }
+                    app.exit(0);
+                });
+            }
+        })
+        .run(tauri::generate_context!())
+        .expect("error while running PLCGuard student");
+}

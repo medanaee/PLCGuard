@@ -1,0 +1,219 @@
+import { useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { useMutation, useQuery } from "@tanstack/react-query";
+import { ArrowRight } from "lucide-react";
+import { Badge, Button, Card, CardContent, CardHeader, CardTitle, cn } from "@plcguard/ui";
+import type { EventView, StudentDetail } from "./store";
+
+const KIND: Record<string, { label: string; tone: "danger" | "warn" | "neutral" | "info" }> = {
+  violation: { label: "تخلف", tone: "danger" },
+  overlay: { label: "پنجره قرمز", tone: "danger" },
+  app_closing: { label: "بستن برنامه", tone: "danger" },
+  firewall: { label: "فایروال", tone: "warn" },
+  gap_long: { label: "قطعی طولانی", tone: "warn" },
+  gap_short: { label: "قطعی کوتاه", tone: "neutral" },
+  hello: { label: "ورود", tone: "info" },
+  final_log: { label: "گزارش نهایی", tone: "info" },
+  offline_request: { label: "درخواست آفلاین", tone: "warn" },
+  offline_log: { label: "لاگ آفلاین", tone: "info" },
+  netchange: { label: "تغییر شبکه", tone: "warn" },
+};
+
+const clock = (ms: number) => new Date(ms).toLocaleTimeString("fa-IR", { hour12: false });
+const dur = (ms: number) => {
+  const s = Math.round(ms / 1000);
+  if (s < 60) return `${s}ث`;
+  const m = Math.floor(s / 60);
+  return m < 60 ? `${m}د ${s % 60}ث` : `${Math.floor(m / 60)}س ${m % 60}د`;
+};
+
+/** Present (green) / absent (red) bar over the whole exam, with a mark for every violation. */
+function Timeline({ d }: { d: StudentDetail }) {
+  const W = 1000;
+  const span = Math.max(1, d.to_ms - d.from_ms);
+  const x = (t: number) => Math.min(W, Math.max(0, ((t - d.from_ms) / span) * W));
+  // every notable moment gets a marker: entries (blue), firewall on (green), bad things (red)
+  const tone = (e: EventView) =>
+    e.kind === "hello" ? "info" : e.kind === "netchange" ? "warn" : e.kind === "firewall" && e.ok ? "ok" : e.kind === "selftest" && e.ok ? "ok" : e.kind === "final_log" ? "muted" : "bad";
+  const marks = d.events.filter((e) => ["violation", "overlay", "app_closing", "firewall", "hello", "final_log", "offline_request", "netchange"].includes(e.kind));
+  const fillOf = (t: string) => (t === "info" ? "fill-primary" : t === "warn" ? "fill-warn" : t === "ok" ? "fill-ok" : t === "muted" ? "fill-muted-foreground" : "fill-danger");
+  const strokeOf = (t: string) => (t === "info" ? "stroke-primary" : t === "warn" ? "stroke-warn" : t === "ok" ? "stroke-ok" : t === "muted" ? "stroke-muted-foreground" : "stroke-danger");
+  return (
+    <div>
+      <svg viewBox={`0 0 ${W} 74`} className="w-full" role="img" aria-label="حضور و غیبت" direction="ltr">
+        <rect x="0" y="22" width={W} height="30" rx="4" className="fill-danger/35" />
+        {d.present.map(([s, e], i) => (
+          <rect key={i} x={x(s)} y="22" width={Math.max(2, x(e) - x(s))} height="30" className="fill-ok">
+            <title>{`حاضر: ${clock(s)} تا ${clock(e)} (${dur(e - s)})`}</title>
+          </rect>
+        ))}
+        {marks.map((m, i) => (
+          <g key={i}>
+            <line x1={x(m.ts_ms)} x2={x(m.ts_ms)} y1="14" y2="60" className={strokeOf(tone(m))} strokeWidth="2" />
+            <polygon points={`${x(m.ts_ms) - 6},4 ${x(m.ts_ms) + 6},4 ${x(m.ts_ms)},16`} className={fillOf(tone(m))}>
+              <title>{`${clock(m.ts_ms)} — ${KIND[m.kind]?.label ?? m.kind}${m.detail ? `: ${m.detail}` : ""}`}</title>
+            </polygon>
+          </g>
+        ))}
+        {[0, 0.25, 0.5, 0.75, 1].map((f) => (
+          <text key={f} x={f * W} y="72" fontSize="16" textAnchor={f === 0 ? "start" : f === 1 ? "end" : "middle"} className="num fill-muted-foreground">
+            {clock(d.from_ms + span * f)}
+          </text>
+        ))}
+      </svg>
+      <div className="mt-1 flex flex-wrap gap-3 text-[11px] text-muted-foreground">
+        <span className="flex items-center gap-1"><i className="inline-block size-2.5 rounded-sm bg-ok" /> حاضر</span>
+        <span className="flex items-center gap-1"><i className="inline-block size-2.5 rounded-sm bg-danger/40" /> غایب (قطع، برنامه بسته، یا فایروال خاموش)</span>
+        <span className="flex items-center gap-1"><i className="inline-block size-0 border-x-[5px] border-t-[8px] border-x-transparent border-t-danger" /> تخلف / بستن برنامه / فایروال خاموش</span>
+        <span className="flex items-center gap-1"><i className="inline-block size-0 border-x-[5px] border-t-[8px] border-x-transparent border-t-primary" /> ورود</span>
+        <span className="flex items-center gap-1"><i className="inline-block size-0 border-x-[5px] border-t-[8px] border-x-transparent border-t-ok" /> فایروال روشن شد</span>
+      </div>
+    </div>
+  );
+}
+
+/** Stretches (start, end) of the exam during which the student was not there. */
+function absences(d: StudentDetail): [number, number][] {
+  const out: [number, number][] = [];
+  let cur = d.from_ms;
+  for (const [s, e] of d.present) {
+    if (s - cur > 1_000) out.push([cur, s]); // gaps within the tolerance are already merged away
+    cur = Math.max(cur, e);
+  }
+  if (d.to_ms - cur > 1_000) out.push([cur, d.to_ms]);
+  return out;
+}
+
+export function StudentPage({ id, onBack }: { id: string; onBack: () => void }) {
+  const [msg, setMsg] = useState<string | null>(null);
+  const q = useQuery({ queryKey: ["detail", id], queryFn: () => invoke<StudentDetail>("student_detail", { student: id }), refetchInterval: 4000 });
+  const clear = useMutation({ mutationFn: () => invoke("clear_overlay", { student: id }) });
+  const grant = useMutation({
+    mutationFn: (allow: boolean) => invoke("grant_offline", { student: id, allow }),
+    onSuccess: (_, allow) => setMsg(allow ? "حالت آفلاین تأیید شد" : "حالت آفلاین لغو شد"),
+    onError: (e) => setMsg(String(e)),
+  });
+  const saveLog = useMutation({
+    mutationFn: () => invoke<string>("save_offline_log", { student: id }),
+    onSuccess: (p) => setMsg(`لاگ رمزگشایی و ذخیره شد: ${p}`),
+    onError: (e) => setMsg(String(e)),
+  });
+
+  const d = q.data;
+  const gone = d ? absences(d) : [];
+  const away = gone.reduce((a, [s, e]) => a + (e - s), 0);
+  const longest = gone.reduce((a, [s, e]) => Math.max(a, e - s), 0);
+  const bad = d?.events.filter((e) => e.kind === "violation").length ?? 0;
+
+  const row = (e: EventView, i: number) => {
+    const k = KIND[e.kind] ?? { label: e.kind, tone: "neutral" as const };
+    return (
+      <div key={i} className="flex items-start gap-2 px-3 py-1.5">
+        <span className="num w-16 shrink-0 pt-0.5 text-xs text-muted-foreground">{clock(e.ts_ms)}</span>
+        <Badge tone={k.tone}>{k.label}</Badge>
+        <div className="num min-w-0 flex-1 truncate text-xs" title={e.detail}>
+          {e.detail || (e.ms ? dur(e.ms) : "")}
+        </div>
+      </div>
+    );
+  };
+
+  return (
+    <div className="mx-auto max-w-6xl space-y-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <Button variant="outline" size="sm" onClick={onBack}>
+          <ArrowRight className="size-3.5" /> بازگشت
+        </Button>
+        <div>
+          <div className="text-base font-semibold">{d?.name || "دانشجو"}</div>
+          <div className="num text-xs text-muted-foreground">{id}</div>
+        </div>
+        {d && <Badge tone={d.firewall === "on" ? "ok" : d.firewall === "off" ? "danger" : "neutral"}>فایروال: {d.firewall === "on" ? "فعال" : d.firewall === "off" ? "خاموش" : "نامشخص"}</Badge>}
+        {d && d.selftest !== "unknown" && <Badge tone={d.selftest === "ok" ? "ok" : "danger"}>تست فایروال: {d.selftest === "ok" ? "موفق" : "ناموفق"}</Badge>}
+        <Button size="sm" variant="outline" className="mr-auto" onClick={() => clear.mutate()}>بستن قرمز</Button>
+      </div>
+
+      {!d && <p className="text-muted-foreground">در حال بارگذاری…</p>}
+      {msg && <p className="num rounded-md border bg-card p-2 text-xs">{msg}</p>}
+
+      {d && (
+        <>
+          <div className="grid grid-cols-2 gap-2 md:grid-cols-4">
+            {[
+              ["حضور", `${d.present_pct}%`, d.present_pct >= 95 ? "text-ok" : d.present_pct >= 80 ? "text-warn" : "text-danger"],
+              ["غیبت کل", dur(away), away > 0 ? "text-warn" : ""],
+              ["بلندترین غیبت", dur(longest), longest > 120_000 ? "text-danger" : ""],
+              ["تخلف", String(bad), bad > 0 ? "text-danger" : ""],
+            ].map(([l, v, c]) => (
+              <Card key={l}>
+                <CardContent className="py-3 text-center">
+                  <div className={cn("num text-2xl font-bold", c)}>{v}</div>
+                  <div className="text-xs text-muted-foreground">{l}</div>
+                </CardContent>
+              </Card>
+            ))}
+          </div>
+
+          <Card>
+            <CardHeader>
+              <CardTitle>حضور و غیبت در طول آزمون</CardTitle>
+              <span className="text-xs text-muted-foreground">{d.running ? "در حال برگزاری" : "پایان‌یافته / شروع نشده"}</span>
+            </CardHeader>
+            <CardContent>
+              <Timeline d={d} />
+            </CardContent>
+          </Card>
+
+          {(d.offline_requested || d.offline_granted || d.has_offline_log || d.selftest === "failed") && (
+            <Card className={(d.offline_requested || d.selftest === "failed") && !d.offline_granted ? "border-warn" : ""}>
+              <CardHeader>
+                <CardTitle>حالت آفلاین</CardTitle>
+                <Badge tone={d.offline_granted ? "info" : "warn"}>{d.offline_granted ? "تأیید شده" : d.offline_requested ? "منتظر تأیید" : d.selftest === "failed" ? "پیشنهاد می‌شود" : "—"}</Badge>
+              </CardHeader>
+              <CardContent className="flex flex-wrap items-center gap-2 text-xs">
+                <span className="text-muted-foreground">
+                  با تأیید شما دانشجو بدون شبکه آزمون می‌دهد؛ وضعیت وای‌فای/اترنت/بلوتوث او ثبت می‌شود و لاگ رمزگذاری‌شده بعد از وصل شدن می‌رسد.
+                </span>
+                {!d.offline_granted ? (
+                  <Button size="sm" onClick={() => grant.mutate(true)}>تأیید حالت آفلاین</Button>
+                ) : (
+                  <Button size="sm" variant="outline" onClick={() => grant.mutate(false)}>لغو</Button>
+                )}
+                {d.has_offline_log && <Button size="sm" variant="outline" onClick={() => saveLog.mutate()}>ذخیره‌ی لاگ آفلاین (CSV)</Button>}
+              </CardContent>
+            </Card>
+          )}
+
+          <div className="grid gap-3 lg:grid-cols-2">
+            <Card>
+              <CardHeader>
+                <CardTitle>غیبت‌ها</CardTitle>
+                <span className="num text-xs text-muted-foreground">{gone.length}</span>
+              </CardHeader>
+              <div className="max-h-[45vh] divide-y overflow-auto">
+                {gone.length === 0 && <p className="p-3 text-xs text-muted-foreground">غیبتی ثبت نشده</p>}
+                {gone.map(([s, e], i) => (
+                  <div key={i} className="flex items-center gap-2 px-3 py-1.5 text-xs">
+                    <span className="num">{clock(s)} تا {clock(e)}</span>
+                    <Badge tone={e - s >= 120_000 ? "danger" : "warn"}>{dur(e - s)}</Badge>
+                  </div>
+                ))}
+              </div>
+            </Card>
+
+            <Card>
+              <CardHeader>
+                <CardTitle>تخلف‌ها و رویدادها</CardTitle>
+                <span className="num text-xs text-muted-foreground">{d.events.length}</span>
+              </CardHeader>
+              <div className="max-h-[45vh] divide-y overflow-auto">
+                {d.events.length === 0 && <p className="p-3 text-xs text-muted-foreground">رویدادی ثبت نشده</p>}
+                {[...d.events].reverse().map(row)}
+              </div>
+            </Card>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}

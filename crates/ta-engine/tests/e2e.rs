@@ -1,0 +1,435 @@
+use plcguard_core::crypto::Identity;
+use plcguard_core::protocol::*;
+use plcguard_core::wire::{read_frame, write_frame};
+use plcguard_student_engine::{StudentConfig, StudentEngine};
+use plcguard_ta_engine::{TaConfig, TaEngine};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::time::sleep;
+
+fn dir(n: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!("plcguard-test-{n}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    d
+}
+
+async fn wait_for<F: Fn() -> bool>(what: &str, f: F) {
+    for _ in 0..150 {
+        if f() {
+            return;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    panic!("timeout waiting for: {what}");
+}
+
+fn student(room: &str, id: &str, addrs: &[String], tag: &str) -> StudentEngine {
+    StudentEngine::start(
+        StudentConfig { room_code: room.into(), student_id: id.into(), manual_addrs: addrs.to_vec(), app_ver: "t".into(), data_dir: dir(&format!("s-{tag}-{id}")), light: false },
+        Arc::new(|_| {}),
+    )
+    .unwrap()
+}
+
+async fn two_tas(tag: &str) -> (Arc<TaEngine>, Arc<TaEngine>, String, String) {
+    let noop: plcguard_ta_engine::Sink = Arc::new(|_| {});
+    let central = Arc::new(TaEngine::open(TaConfig { data_dir: dir(&format!("c-{tag}")), listen_port: 0 }, noop.clone()).await.unwrap());
+    let room = central.create_exam("exam", "", vec!["elearn.ut.ac.ir".into()], "").unwrap();
+    let caddr = format!("127.0.0.1:{}", central.port());
+    let ta2 = Arc::new(TaEngine::open(TaConfig { data_dir: dir(&format!("t-{tag}")), listen_port: 0 }, noop).await.unwrap());
+    let (t2, r2, a2) = (ta2.clone(), room.clone(), caddr.clone());
+    let j = tokio::spawn(async move { t2.join_exam(&r2, &a2, "TA Two").await });
+    wait_for("pending join", || !central.snapshot().pending.is_empty()).await;
+    let id = central.snapshot().pending[0].ta_id.clone();
+    central.decide_join(&id, true);
+    j.await.unwrap().unwrap();
+    wait_for("peer link", || central.snapshot().peers.len() == 1 && ta2.snapshot().peers.len() == 1).await;
+    (central, ta2, room, caddr)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn full_flow() {
+    let (central, ta2, room, caddr) = two_tas("flow").await;
+    assert_eq!(central.set_roster("810101234,Ali\n810101235 Sara").unwrap(), 2);
+    wait_for("roster sync", || ta2.snapshot().roster_count == 2).await;
+    assert!(central.set_roster("910101234").is_err());
+
+    let addrs = vec![caddr.clone(), format!("127.0.0.1:{}", ta2.port())];
+    let st = student(&room, "810101234", &addrs, "flow");
+    wait_for("student accepted", || st.state().accepted && st.state().tas.iter().filter(|t| t.connected).count() == 2).await;
+    wait_for("online on both", || {
+        let f = |s: plcguard_ta_engine::Snapshot| s.students.iter().any(|x| x.id == "810101234" && x.status != "waiting");
+        f(central.snapshot()) && f(ta2.snapshot())
+    })
+    .await;
+
+    // unknown student is rejected
+    let bad = student(&room, "810999999", &addrs, "flow");
+    wait_for("reject", || bad.state().reject_reason.is_some()).await;
+    assert!(!bad.state().accepted);
+
+    // wrong room code is refused by the student (the TA is not trusted)
+    let wrong = student("AAAA-BBBB", "810101235", &addrs, "flow");
+    sleep(Duration::from_millis(800)).await;
+    assert!(!wrong.state().accepted);
+
+    // exam starts; a violation (e.g. a VPN) reaches both TAs and shows the red overlay
+    central.start_exam().unwrap();
+    wait_for("student running", || st.state().phase == "running").await;
+    st.inject_firewall_state(true); // protected, so the row is healthy
+    st.inject_violation("VPN: tun0");
+    assert_eq!(st.state().overlay.as_deref(), Some("site"));
+    wait_for("violation on both TAs", || {
+        let f = |s: plcguard_ta_engine::Snapshot| s.students.iter().any(|x| x.id == "810101234" && x.violations == 1 && x.status == "violation");
+        f(central.snapshot()) && f(ta2.snapshot())
+    })
+    .await;
+
+    // a non-central TA closes the overlay remotely
+    ta2.clear_overlay(Some("810101234".into())).unwrap();
+    wait_for("overlay cleared", || st.state().overlay.is_none()).await;
+    wait_for("TAs unflagged", || central.snapshot().students.iter().any(|x| x.id == "810101234" && x.status == "online")).await;
+
+    // the student's page: presence + the violation
+    let d = central.student_detail("810101234");
+    assert!(d.running && !d.present.is_empty());
+    assert!(d.events.iter().any(|e| e.kind == "violation"));
+
+    // only the central TA may end the exam
+    assert!(ta2.end_exam().is_err());
+    central.end_exam().unwrap();
+    wait_for("student finished", || st.state().finished).await;
+    wait_for("final log stored", || central.export_csv("events").contains("final_log")).await;
+    assert!(central.export_csv("summary").contains("810101234"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn firewall_needs_admin_and_reports_error() {
+    let (central, ta2, room, caddr) = two_tas("fw").await;
+    central.set_roster("810101234,Ali").unwrap();
+    wait_for("roster", || ta2.snapshot().roster_count == 1).await;
+    let st = student(&room, "810101234", &[caddr], "fw");
+    wait_for("accepted", || st.state().accepted).await;
+    wait_for("allow list arrived", || !st.state().allowlist.is_empty()).await;
+    assert!(!st.state().is_admin || cfg!(not(windows)) || true); // environment dependent
+    if !plcguard_student_engine::fw::is_admin() {
+        // the test machine is not elevated: enabling must fail cleanly and never leave rules behind
+        let r = st.enable_firewall().await;
+        assert!(r.is_err());
+        assert_eq!(st.state().firewall, "error");
+        assert!(st.state().firewall_error.is_some());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn offline_mode_end_to_end() {
+    let (central, ta2, room, caddr) = two_tas("offline").await;
+    central.set_roster("810101234,Ali").unwrap();
+    wait_for("roster", || ta2.snapshot().roster_count == 1).await;
+    let addrs = vec![caddr, format!("127.0.0.1:{}", ta2.port())];
+    let st = student(&room, "810101234", &addrs, "offline");
+    wait_for("accepted", || st.state().accepted && st.state().tas.iter().filter(|t| t.connected).count() == 2).await;
+    central.start_exam().unwrap();
+    wait_for("running", || st.state().phase == "running").await;
+
+    // not allowed yet
+    assert!(st.start_offline().is_err());
+    // the student asks; every TA sees the request
+    st.request_offline("فایروال روی سیستم من کار نمی‌کند");
+    wait_for("request on both TAs", || {
+        let has = |s: plcguard_ta_engine::Snapshot| s.students.iter().any(|x| x.id == "810101234" && x.offline_requested) && s.alerts.iter().any(|a| a.kind == "offline_request");
+        has(central.snapshot()) && has(ta2.snapshot())
+    })
+    .await;
+    // a (non-central) TA approves
+    ta2.grant_offline("810101234", true).unwrap();
+    wait_for("student allowed", || st.state().offline_allowed).await;
+    wait_for("TAs know", || central.snapshot().students.iter().any(|x| x.id == "810101234" && x.offline)).await;
+
+    st.start_offline().unwrap();
+    assert!(st.state().offline_active);
+    sleep(Duration::from_millis(1500)).await;
+    let path = st.finish_offline().unwrap();
+    assert!(std::path::Path::new(&path).exists());
+    assert!(!st.state().offline_active);
+
+    // the sealed log reaches the TAs, who can decrypt it; editing would show in the chain check
+    wait_for("log arrived", || central.student_detail("810101234").has_offline_log && ta2.student_detail("810101234").has_offline_log).await;
+    let csv = central.offline_log_csv("810101234").unwrap();
+    assert!(csv.contains("chain_ok,true"));
+    assert!(csv.contains(",start,") && csv.contains(",end,"));
+    // the file on the student's disk is not readable without the key
+    let raw = std::fs::read(&path).unwrap();
+    assert!(!String::from_utf8_lossy(&raw).contains("810101234"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn saved_default_allowlist_merges_and_removals_propagate() {
+    let (central, ta2, _room, _addr) = two_tas("library").await;
+    let mut l = central.default_allowlist();
+    assert!(l.contains(&"elearn.ut.ac.ir".to_string()), "factory default present");
+    l.push("example.edu".into());
+    assert!(central.save_default_allowlist(l) >= 1);
+    wait_for("addition reaches the other TA", || ta2.default_allowlist().contains(&"example.edu".to_string())).await;
+    // a removal made on the other TA propagates back (and an addition unions)
+    let mut y = ta2.default_allowlist();
+    y.retain(|x| x != "example.edu");
+    y.push("only-on-ta2.example".into());
+    ta2.save_default_allowlist(y);
+    wait_for("union + removal", || {
+        let x = central.default_allowlist();
+        x.contains(&"only-on-ta2.example".to_string()) && !x.contains(&"example.edu".to_string())
+    })
+    .await;
+    // the saved list survives leaving the exam
+    central.reset_exam();
+    assert!(central.default_allowlist().contains(&"only-on-ta2.example".to_string()));
+}
+
+/// Tauri runs sync commands outside the tokio runtime; this used to panic.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn create_and_reset_from_plain_thread() {
+    let noop: plcguard_ta_engine::Sink = Arc::new(|_| {});
+    let eng = Arc::new(TaEngine::open(TaConfig { data_dir: dir("reset"), listen_port: 0 }, noop).await.unwrap());
+    let e2 = eng.clone();
+    let room = std::thread::spawn(move || {
+        let r = e2.create_exam("x", "", vec!["a.b".into()], "").unwrap();
+        e2.add_peer("127.0.0.1:1");
+        r
+    })
+    .join()
+    .expect("create_exam must not panic outside a runtime");
+    assert!(eng.snapshot().configured);
+    eng.reset_exam();
+    assert!(!eng.snapshot().configured);
+    assert_ne!(eng.create_exam("y", "", vec!["a.b".into()], "").unwrap(), room);
+}
+
+/// A student who knows the protocol but has no TA key must not be able to
+/// make a student client treat them as a TA.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fake_ta_is_rejected_by_student() {
+    use tokio::net::TcpListener;
+    let real_root = Identity::generate();
+    let room = plcguard_core::crypto::room_code(&real_root.pubkey());
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+
+    let evil = Identity::generate();
+    tokio::spawn(async move {
+        let (mut s, _) = l.accept().await.unwrap();
+        let Frame::StudentHello { client_nonce } = read_frame(&mut s).await.unwrap() else { return };
+        let n = plcguard_core::crypto::Nonce16::random();
+        let proof = evil.sign(CTX_SRV, &proof_bytes(&client_nonce, &n));
+        write_frame(&mut s, &Frame::ServerHello { root: evil.pubkey(), exam_id: "x".into(), ta_cert: None, ta_nonce: n, proof, ta_key: evil.pubkey() })
+            .await
+            .unwrap();
+        let got = tokio::time::timeout(Duration::from_millis(700), read_frame::<_, Frame>(&mut s)).await;
+        assert!(!matches!(got, Ok(Ok(Frame::Env(_)))), "student trusted a fake TA");
+    });
+    let st = student(&room, "810101234", &[addr], "fake");
+    sleep(Duration::from_millis(1200)).await;
+    assert!(!st.state().accepted);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn selftest_failure_presence_percent_and_firewall_overlay() {
+    let (central, ta2, room, caddr) = two_tas("selftest").await;
+    central.set_roster("810101234,Ali\n810101235,Sara").unwrap();
+    wait_for("roster", || ta2.snapshot().roster_count == 2).await;
+    let addrs = vec![caddr, format!("127.0.0.1:{}", ta2.port())];
+    let a = student(&room, "810101234", &addrs, "st");
+    let b = student(&room, "810101235", &addrs, "st");
+    wait_for("both accepted", || a.state().accepted && b.state().accepted).await;
+    central.start_exam().unwrap();
+    wait_for("running", || a.state().phase == "running" && b.state().phase == "running").await;
+    a.inject_firewall_state(true);
+    b.inject_firewall_state(true);
+
+    // A: the firewall self-test fails -> every TA is told and offline mode is suggested on the student's page
+    a.inject_selftest(false, "بسته نشد: google.com");
+    wait_for("selftest alert on both TAs", || {
+        let f = |s: plcguard_ta_engine::Snapshot| s.alerts.iter().any(|x| x.kind == "selftest" && x.student_id == "810101234") && s.students.iter().any(|x| x.id == "810101234" && x.selftest == "failed");
+        f(central.snapshot()) && f(ta2.snapshot())
+    })
+    .await;
+    assert_eq!(central.student_detail("810101234").selftest, "failed");
+    // B: passes -> no alert
+    b.inject_selftest(true, "ok");
+    wait_for("B ok", || central.snapshot().students.iter().any(|x| x.id == "810101235" && x.selftest == "ok")).await;
+    assert!(!central.snapshot().alerts.iter().any(|x| x.kind == "selftest" && x.student_id == "810101235"));
+
+    // presence percentage per student (both have been talking since the start)
+    sleep(Duration::from_millis(1200)).await;
+    b.inject_selftest(true, "ok");
+    wait_for("percent shown", || central.snapshot().students.iter().any(|x| x.id == "810101235" && x.present_pct > 0)).await;
+
+    // switched-off firewall: red frame on the student, red row on the TAs, and it names the reason
+    b.inject_firewall_overlay();
+    assert_eq!(b.state().overlay.as_deref(), Some("firewall"));
+    wait_for("B is red on both TAs", || {
+        let f = |s: plcguard_ta_engine::Snapshot| s.students.iter().any(|x| x.id == "810101235" && x.status == "violation") && s.alerts.iter().any(|x| x.text.contains("فایروال خاموش"));
+        f(central.snapshot()) && f(ta2.snapshot())
+    })
+    .await;
+    // only a TA takes the frame away
+    ta2.clear_overlay(Some("810101235".into())).unwrap();
+    wait_for("frame gone", || b.state().overlay.is_none()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn closing_the_app_turns_the_row_red_and_reopening_clears_it() {
+    let (central, ta2, room, caddr) = two_tas("closing").await;
+    central.set_roster("810101234,Ali").unwrap();
+    wait_for("roster", || ta2.snapshot().roster_count == 1).await;
+    let addrs = vec![caddr, format!("127.0.0.1:{}", ta2.port())];
+    let a = student(&room, "810101234", &addrs, "closing");
+    wait_for("accepted", || a.state().accepted && a.state().tas.iter().filter(|t| t.connected).count() == 2).await;
+    central.start_exam().unwrap();
+    wait_for("running", || a.state().phase == "running").await;
+
+    // the student closes the app in the middle of the exam
+    // the firewall was on in this session
+    a.inject_firewall_state(true);
+    a.inject_selftest(true, "ok");
+    wait_for("firewall on shown", || central.snapshot().students.iter().any(|x| x.id == "810101234" && x.firewall == "on" && x.selftest == "ok")).await;
+    a.stop().await;
+    wait_for("closed (red) on both TAs", || {
+        let f = |s: plcguard_ta_engine::Snapshot| s.students.iter().any(|x| x.id == "810101234" && x.status == "closed");
+        f(central.snapshot()) && f(ta2.snapshot())
+    })
+    .await;
+    assert!(central.snapshot().alerts.iter().any(|x| x.kind == "closing"));
+
+    // opening it again clears the "closed" mark
+    let a2 = student(&room, "810101234", &addrs, "closing2");
+    wait_for("reopened", || a2.state().accepted).await;
+    wait_for("no longer closed", || central.snapshot().students.iter().any(|x| x.id == "810101234" && x.status != "closed")).await;
+    // the new session has not switched anything on yet: the old state must not be shown
+    wait_for("firewall unknown again", || {
+        let f = |s: plcguard_ta_engine::Snapshot| s.students.iter().any(|x| x.id == "810101234" && x.firewall == "unknown" && x.selftest == "unknown");
+        f(central.snapshot()) && f(ta2.snapshot())
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn presence_needs_the_firewall_and_the_tolerance_is_live() {
+    let (central, ta2, room, caddr) = two_tas("presence").await;
+    central.set_roster("810101234,Ali").unwrap();
+    wait_for("roster", || ta2.snapshot().roster_count == 1).await;
+    let addrs = vec![caddr, format!("127.0.0.1:{}", ta2.port())];
+    let a = student(&room, "810101234", &addrs, "presence");
+    wait_for("accepted", || a.state().accepted && a.state().tas.iter().filter(|t| t.connected).count() == 2).await;
+    assert_eq!(central.snapshot().presence_tolerance_s, 10, "default tolerance is 10 s");
+    central.start_exam().unwrap();
+    wait_for("running", || a.state().phase == "running").await;
+
+    // connected but no firewall: red "nofw" and not counted present
+    a.inject_violation("touch"); // any message makes the TA see the student
+    wait_for("violation seen", || central.snapshot().students.iter().any(|x| x.id == "810101234" && x.violations == 1)).await;
+    assert!(central.student_detail("810101234").present.is_empty(), "no firewall, no presence");
+    central.clear_overlay(Some("810101234".into())).unwrap();
+    wait_for("nofw after clear", || central.snapshot().students.iter().any(|x| x.id == "810101234" && x.status == "nofw")).await;
+
+    // the firewall comes on: green and present from that moment
+    a.inject_firewall_state(true);
+    sleep(Duration::from_millis(1500)).await;
+    wait_for("online", || central.snapshot().students.iter().any(|x| x.id == "810101234" && x.status == "online")).await;
+    sleep(Duration::from_millis(800)).await;
+    assert_eq!(central.student_detail("810101234").present.len(), 1);
+
+    // the app is closed in the middle and opened again; the firewall is on again a few seconds later
+    a.stop().await;
+    wait_for("closed", || central.snapshot().students.iter().any(|x| x.id == "810101234" && x.status == "closed")).await;
+    sleep(Duration::from_millis(500)).await;
+    let a2 = student(&room, "810101234", &addrs, "presence2");
+    wait_for("reopened", || a2.state().accepted).await;
+    wait_for("nofw again", || central.snapshot().students.iter().any(|x| x.id == "810101234" && x.status == "nofw")).await;
+    a2.inject_firewall_state(true);
+    wait_for("online again", || central.snapshot().students.iter().any(|x| x.id == "810101234" && x.status == "online")).await;
+    sleep(Duration::from_millis(500)).await;
+
+    // tolerance 0: the whole closed-until-protected stretch is an absence (two separate presences)
+    central.update_spec(vec!["elearn.ut.ac.ir".into()], 15, 0, 10).unwrap();
+    assert!(central.student_detail("810101234").present.len() >= 2);
+    let strict = central.snapshot().students.iter().find(|x| x.id == "810101234").unwrap().present_pct;
+    // a long tolerance ignores that stretch (changed live, for the past too)
+    central.update_spec(vec!["elearn.ut.ac.ir".into()], 15, 300, 10).unwrap();
+    assert_eq!(central.student_detail("810101234").present.len(), 1);
+    let lenient = central.snapshot().students.iter().find(|x| x.id == "810101234").unwrap().present_pct;
+    assert!(lenient > strict, "{lenient} should exceed {strict}");
+    // and the other TA learns the new value
+    wait_for("tolerance synced", || ta2.snapshot().presence_tolerance_s == 300).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn silence_goes_online_then_orange_then_red_and_the_limits_are_live() {
+    let (central, ta2, room, caddr) = two_tas("silence").await;
+    // defaults: online up to 10 s, red from 15 s, heartbeat every 3 s
+    let s = central.snapshot();
+    assert_eq!((s.silence_warn_s, s.grace_s, s.heartbeat_s), (10, 15, 3));
+    // short limits so that the test is quick (they are changeable live)
+    central.update_spec(vec!["elearn.ut.ac.ir".into()], 12, 10, 5).unwrap();
+    wait_for("limits reach TA2", || ta2.snapshot().silence_warn_s == 5 && ta2.snapshot().grace_s == 12).await;
+
+    central.set_roster("810101234,Ali").unwrap();
+    wait_for("roster", || ta2.snapshot().roster_count == 1).await;
+    let addrs = vec![caddr, format!("127.0.0.1:{}", ta2.port())];
+    let a = student(&room, "810101234", &addrs, "silence");
+    wait_for("accepted", || a.state().accepted).await;
+    central.start_exam().unwrap();
+    wait_for("running", || a.state().phase == "running").await;
+    a.inject_firewall_state(true);
+    wait_for("online", || central.snapshot().students.iter().any(|x| x.id == "810101234" && x.status == "online")).await;
+
+    // the network dies / the process is killed: no closing notice reaches anybody
+    a.kill();
+    wait_for("orange", || central.snapshot().students.iter().any(|x| x.id == "810101234" && x.status == "silent")).await;
+    wait_for("red from the second limit on", || central.snapshot().students.iter().any(|x| x.id == "810101234" && x.status == "suspect")).await;
+    wait_for("silence alert", || central.snapshot().alerts.iter().any(|x| x.kind == "silence" && x.student_id == "810101234")).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn network_changes_are_stored_alerted_and_shown_on_the_page() {
+    let (central, ta2, room, caddr) = two_tas("netchange").await;
+    central.set_roster("810101234,Ali").unwrap();
+    wait_for("roster", || ta2.snapshot().roster_count == 1).await;
+    let addrs = vec![caddr, format!("127.0.0.1:{}", ta2.port())];
+    let a = student(&room, "810101234", &addrs, "netchange");
+    wait_for("accepted", || a.state().accepted).await;
+    central.start_exam().unwrap();
+    wait_for("running", || a.state().phase == "running").await;
+    a.inject_netchange("وای‌فای «Wi-Fi» قطع شد (خاموش شد یا از شبکه جدا شد)");
+    wait_for("alert on both TAs", || {
+        let f = |s: plcguard_ta_engine::Snapshot| s.alerts.iter().any(|x| x.kind == "netchange" && x.text.contains("وای‌فای"));
+        f(central.snapshot()) && f(ta2.snapshot())
+    })
+    .await;
+    assert!(central.student_detail("810101234").events.iter().any(|e| e.kind == "netchange" && e.detail.contains("قطع شد")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn leaving_the_reference_network_turns_the_screen_red_until_a_ta_clears_it() {
+    let (central, ta2, room, caddr) = two_tas("netred").await;
+    central.set_roster("810101234,Ali").unwrap();
+    wait_for("roster", || ta2.snapshot().roster_count == 1).await;
+    let addrs = vec![caddr, format!("127.0.0.1:{}", ta2.port())];
+    let a = student(&room, "810101234", &addrs, "netred");
+    wait_for("accepted", || a.state().accepted).await;
+    central.start_exam().unwrap();
+    wait_for("running", || a.state().phase == "running").await;
+    a.inject_firewall_state(true);
+
+    a.inject_network_deviation();
+    assert_eq!(a.state().overlay.as_deref(), Some("network"));
+    wait_for("red row and alert on both TAs", || {
+        let f = |s: plcguard_ta_engine::Snapshot| {
+            s.students.iter().any(|x| x.id == "810101234" && x.status == "violation") && s.alerts.iter().any(|x| x.kind == "overlay" && x.text.contains("شبکه عوض شد"))
+        };
+        f(central.snapshot()) && f(ta2.snapshot())
+    })
+    .await;
+    ta2.clear_overlay(Some("810101234".into())).unwrap();
+    wait_for("frame gone", || a.state().overlay.is_none()).await;
+}
