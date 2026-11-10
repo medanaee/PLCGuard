@@ -29,4 +29,12 @@ Linux x64, macOS Apple Silicon, and macOS Intel. Download the four
 `plcguard-*` artifacts from the successful workflow run; each includes Student
 and TA installers. Artifacts are retained for 30 days. Installers are unsigned.
 
+Inspect and download builds with GitHub CLI:
+
+```sh
+gh run list --workflow build.yml
+gh run view RUN_ID
+gh run download RUN_ID
+```
+
 Local release builds: `pnpm build:student` and `pnpm build:ta`.
