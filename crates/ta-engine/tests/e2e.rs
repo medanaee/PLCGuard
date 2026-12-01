@@ -672,14 +672,13 @@ async fn file_repo_visibility_download_and_encrypted_upload_delete() {
     assert!(full_str.contains("810101234-Ali/Uploads/answer.zip"));
     assert!(full_str.contains("810101234-Ali/report.txt"));
     assert!(full_str.contains("810101234-Ali/report.html"));
-    assert!(full_str.contains("810101234-Ali/report.png"));
-    assert!(full_bytes.windows(4).any(|w| w == b"\x89PNG"));
+    assert!(!full_str.contains("report.png"));
 
     let rep_zip = work.join("reports.zip");
     central.export_reports_zip(&rep_zip).unwrap();
     let rep_str = String::from_utf8_lossy(&std::fs::read(&rep_zip).unwrap()).into_owned();
     assert!(rep_str.contains("810101234-Ali/report.html"));
-    assert!(rep_str.contains("810101234-Ali/report.png"));
+    assert!(!rep_str.contains("report.png"));
     assert!(!rep_str.contains("Uploads/"));
 
     let up_zip = work.join("uploads.zip");
