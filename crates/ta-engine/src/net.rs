@@ -213,22 +213,6 @@ async fn student_conn(inn: Arc<Inner>, s: TcpStream, cn: Nonce16, peer: SocketAd
         }
     }
 
-    // Reject simultaneous login with the same student ID from another device at ANY time (before or after exam start).
-    let already_active = {
-        let m = inn.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        m.get(&sid).map_or(false, |rt| {
-            let different_device = (!student_hwid.is_empty() && !rt.hwid.is_empty() && rt.hwid != student_hwid)
-                || (rt.hwid.is_empty() && !rt.host.is_empty() && rt.host != host);
-            rt.conns > 0 && !rt.session.is_empty() && rt.session != hello.session && different_device
-        })
-    };
-    if already_active {
-        let why = "این شماره دانشجویی هم‌اکنون روی دستگاه دیگری متصل است";
-        write_frame(&mut wr, &verdict(false, why)).await?;
-        inn.alert(&sid, "duplicate", format!("تلاش ورود هم‌زمان از دستگاه دوم رد شد ({host})"), "danger");
-        return Ok(());
-    }
-
     // Enforce per-exam 1-to-1 lock between student_id and hardware ID (hwid) once the exam has started.
     // Before start (Pending), students may freely switch/fix their student ID; on start_exam, their latest laptop locks in.
     if !student_hwid.is_empty() && inn.phase() != Phase::Pending {
@@ -261,6 +245,22 @@ async fn student_conn(inn: Arc<Inner>, s: TcpStream, cn: Nonce16, peer: SocketAd
         if need_bind {
             inn.synced_event(&sid, "hwid_bind", serde_json::json!({ "hwid": student_hwid }));
         }
+    }
+
+    // Reject simultaneous login with the same student ID from another device at ANY time (before or after exam start).
+    let already_active = {
+        let m = inn.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        m.get(&sid).map_or(false, |rt| {
+            let different_device = (!student_hwid.is_empty() && !rt.hwid.is_empty() && rt.hwid != student_hwid)
+                || (rt.hwid.is_empty() && !rt.host.is_empty() && rt.host != host);
+            rt.conns > 0 && !rt.session.is_empty() && rt.session != hello.session && different_device
+        })
+    };
+    if already_active {
+        let why = "این شماره دانشجویی هم‌اکنون روی دستگاه دیگری متصل است";
+        write_frame(&mut wr, &verdict(false, why)).await?;
+        inn.alert(&sid, "duplicate", format!("تلاش ورود هم‌زمان از دستگاه دوم رد شد ({host})"), "danger");
+        return Ok(());
     }
 
     // Register the session; detect duplicates / restarts.

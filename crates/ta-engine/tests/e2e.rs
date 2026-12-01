@@ -617,6 +617,7 @@ async fn hwid_locks_student_to_laptop_for_exam_only() {
     let a3 = make("810101234", "laptop-B", "3");
     wait_for("a3 accepted on laptop-B", || a3.state().accepted).await;
     a3.stop().await;
+    sleep(Duration::from_millis(300)).await;
 
     // 4. Same student from a different laptop-A -> rejected
     let other_laptop = make("810101234", "laptop-A", "4");
