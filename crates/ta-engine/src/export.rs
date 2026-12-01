@@ -1,11 +1,11 @@
-//! Pure-Rust ZIP archive, HTML/TXT report, and PNG timeline generator for TA exports.
+//! Pure-Rust ZIP archive and HTML/TXT report generator for TA exports.
 //! Zero external crates required (stays compatible with `--locked` builds).
 
 use crate::{StudentDetail, StudentRow, TaEngine};
 use std::collections::HashSet;
 use std::path::Path;
 
-// ------------------------------------------------------------------ CRC-32 & Adler-32
+// ------------------------------------------------------------------ CRC-32
 
 fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xffff_ffffu32;
@@ -16,16 +16,6 @@ fn crc32(data: &[u8]) -> u32 {
         }
     }
     !crc
-}
-
-fn adler32(data: &[u8]) -> u32 {
-    const MOD: u32 = 65521;
-    let (mut a, mut b) = (1u32, 0u32);
-    for &x in data {
-        a = (a + x as u32) % MOD;
-        b = (b + a) % MOD;
-    }
-    (b << 16) | a
 }
 
 // ------------------------------------------------------------------ ZIP writer (STORED, UTF-8)
@@ -127,170 +117,6 @@ impl ZipWriter {
         self.buf.extend_from_slice(&0u16.to_le_bytes());
         self.buf
     }
-}
-
-// ------------------------------------------------------------------ Pure-Rust PNG timeline renderer
-
-fn png_chunk(kind: &[u8; 4], data: &[u8], out: &mut Vec<u8>) {
-    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    out.extend_from_slice(kind);
-    out.extend_from_slice(data);
-    let mut crc_in = Vec::with_capacity(4 + data.len());
-    crc_in.extend_from_slice(kind);
-    crc_in.extend_from_slice(data);
-    out.extend_from_slice(&crc32(&crc_in).to_be_bytes());
-}
-
-fn encode_png_rgb(w: u32, h: u32, rgb: &[u8]) -> Vec<u8> {
-    let mut raw = Vec::with_capacity((h * (1 + w * 3)) as usize);
-    let stride = (w * 3) as usize;
-    for y in 0..h as usize {
-        raw.push(0); // filter: None
-        raw.extend_from_slice(&rgb[y * stride..(y + 1) * stride]);
-    }
-    // Uncompressed (stored) zlib stream
-    let mut zlib = Vec::with_capacity(raw.len() + (raw.len() / 65535 + 1) * 5 + 6);
-    zlib.push(0x78);
-    zlib.push(0x01);
-    let mut pos = 0usize;
-    while pos < raw.len() {
-        let end = (pos + 65535).min(raw.len());
-        let is_last = end == raw.len();
-        let len = (end - pos) as u16;
-        zlib.push(if is_last { 1 } else { 0 });
-        zlib.extend_from_slice(&len.to_le_bytes());
-        zlib.extend_from_slice(&(!len).to_le_bytes());
-        zlib.extend_from_slice(&raw[pos..end]);
-        pos = end;
-    }
-    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
-
-    let mut png = Vec::new();
-    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
-    let mut ihdr = Vec::with_capacity(13);
-    ihdr.extend_from_slice(&w.to_be_bytes());
-    ihdr.extend_from_slice(&h.to_be_bytes());
-    ihdr.push(8); // bit depth
-    ihdr.push(2); // RGB
-    ihdr.push(0);
-    ihdr.push(0);
-    ihdr.push(0);
-    png_chunk(b"IHDR", &ihdr, &mut png);
-    png_chunk(b"IDAT", &zlib, &mut png);
-    png_chunk(b"IEND", &[], &mut png);
-    png
-}
-
-fn fill_rect(rgb: &mut [u8], w: u32, h: u32, x0: u32, y0: u32, rw: u32, rh: u32, col: [u8; 3]) {
-    let x1 = (x0 + rw).min(w);
-    let y1 = (y0 + rh).min(h);
-    for y in y0..y1 {
-        for x in x0..x1 {
-            let idx = ((y * w + x) * 3) as usize;
-            rgb[idx..idx + 3].copy_from_slice(&col);
-        }
-    }
-}
-
-/// Minimal 5x7 ASCII glyph bitmap for rendering crisp labels inside `report.png`.
-fn glyph_5x7(ch: char) -> [u8; 7] {
-    match ch.to_ascii_uppercase() {
-        '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
-        '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
-        '2' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],
-        '3' => [0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E],
-        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
-        '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
-        '6' => [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E],
-        '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
-        '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
-        '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
-        'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
-        'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
-        'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
-        'D' => [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C],
-        'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
-        'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
-        'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
-        'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
-        'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
-        'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
-        'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
-        'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
-        'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
-        'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
-        'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
-        'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
-        'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
-        'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
-        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
-        'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
-        'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
-        'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
-        'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
-        ':' => [0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x00],
-        '%' => [0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03],
-        '/' => [0x01, 0x01, 0x02, 0x04, 0x08, 0x10, 0x10],
-        '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
-        '|' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
-        _ => [0; 7],
-    }
-}
-
-fn draw_text(rgb: &mut [u8], w: u32, h: u32, mut x: u32, y: u32, scale: u32, text: &str, col: [u8; 3]) {
-    for ch in text.chars() {
-        let g = glyph_5x7(ch);
-        for (ry, row) in g.iter().enumerate() {
-            for rx in 0..5 {
-                if (row >> (4 - rx)) & 1 == 1 {
-                    fill_rect(rgb, w, h, x + rx * scale, y + ry as u32 * scale, scale, scale, col);
-                }
-            }
-        }
-        x += 6 * scale;
-    }
-}
-
-fn render_report_png(row: &StudentRow, detail: &StudentDetail) -> Vec<u8> {
-    let (w, h) = (840u32, 180u32);
-    let mut rgb = vec![24u8; (w * h * 3) as usize]; // dark slate background
-    fill_rect(&mut rgb, w, h, 0, 0, w, h, [18, 22, 30]);
-    fill_rect(&mut rgb, w, h, 0, 0, w, 6, if row.violations > 0 { [220, 53, 69] } else if detail.present_pct >= 90.0 { [34, 197, 94] } else { [245, 158, 11] });
-
-    let line1 = format!("PLCGUARD REPORT  |  SID: {}  |  STATUS: {}", row.id, row.status.to_uppercase());
-    draw_text(&mut rgb, w, h, 24, 24, 2, &line1, [241, 245, 249]);
-
-    let line2 = format!(
-        "PRESENCE: {}%  |  VIOLATIONS: {}  |  GAPS: {}/{}  |  FW: {}",
-        detail.present_pct as u32,
-        row.violations,
-        row.gaps_long,
-        row.gaps_short,
-        detail.firewall.to_uppercase()
-    );
-    draw_text(&mut rgb, w, h, 24, 54, 2, &line2, [148, 163, 184]);
-
-    // Presence timeline bar
-    let (bx, by, bw, bh) = (24u32, 92u32, w - 48, 44u32);
-    fill_rect(&mut rgb, w, h, bx, by, bw, bh, [45, 55, 72]); // absence background
-    let total = (detail.to_ms - detail.from_ms).max(1) as f64;
-    for &(s, e) in &detail.present {
-        let sx = (((s - detail.from_ms).max(0) as f64 / total) * bw as f64) as u32;
-        let ex = (((e - detail.from_ms).max(0) as f64 / total) * bw as f64).ceil() as u32;
-        if ex > sx {
-            fill_rect(&mut rgb, w, h, bx + sx, by, (ex - sx).min(bw - sx), bh, [34, 197, 94]);
-        }
-    }
-    // Red markers for violations / overlays / closing
-    for ev in &detail.events {
-        if matches!(ev.kind.as_str(), "violation" | "overlay" | "app_closing") {
-            let ex = (((ev.ts_ms - detail.from_ms).max(0) as f64 / total) * bw as f64) as u32;
-            fill_rect(&mut rgb, w, h, bx + ex.min(bw.saturating_sub(3)), by.saturating_sub(4), 3, bh + 8, [239, 68, 68]);
-        }
-    }
-
-    draw_text(&mut rgb, w, h, 24, 152, 1, "GREEN: PRESENT   |   GRAY: ABSENT   |   RED MARKER: VIOLATION / OVERLAY / CLOSE", [148, 163, 184]);
-    encode_png_rgb(w, h, &rgb)
 }
 
 // ------------------------------------------------------------------ TXT & HTML reports
@@ -413,14 +239,14 @@ fn folder_name(sid: &str, name: &str) -> String {
 // ------------------------------------------------------------------ TaEngine export API
 
 impl TaEngine {
-    /// Full ZIP export: per-student `<SID>-<NAME>/` with `report.txt`, `report.html`, `report.png`,
+    /// Full ZIP export: per-student `<SID>-<NAME>/` with `report.txt`, `report.html`,
     /// `events.csv`, `offline-log.csv` (if any), AND decrypted uploads inside `<SID>-<NAME>/Uploads/`.
     pub fn export_all_data_zip(&self, out_path: &Path) -> Result<String, String> {
         self.build_export_zip(out_path, true, true)
     }
 
     /// Reports-only ZIP export: per-student `<SID>-<NAME>/` with `report.txt`, `report.html`,
-    /// `report.png`, `events.csv`, `offline-log.csv` (no uploaded files).
+    /// `events.csv`, `offline-log.csv` (no uploaded files).
     pub fn export_reports_zip(&self, out_path: &Path) -> Result<String, String> {
         self.build_export_zip(out_path, true, false)
     }
@@ -490,7 +316,6 @@ impl TaEngine {
                 let detail = self.student_detail(&row.id);
                 zip.add_file(&format!("{dir}/report.txt"), render_report_txt(&snap.exam_name, row, &detail, &up_names).as_bytes());
                 zip.add_file(&format!("{dir}/report.html"), render_report_html(&snap.exam_name, row, &detail, &up_names).as_bytes());
-                zip.add_file(&format!("{dir}/report.png"), &render_report_png(row, &detail));
                 zip.add_file(&format!("{dir}/events.csv"), student_events_csv(&detail).as_bytes());
                 if detail.has_offline_log {
                     if let Ok(csv) = self.offline_log_csv(&row.id) {

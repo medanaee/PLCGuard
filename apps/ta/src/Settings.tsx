@@ -15,6 +15,7 @@ export function Settings({ s }: { s: Snapshot }) {
   const [roster, setRoster] = useState("");
   const [peer, setPeer] = useState("");
   const [msg, setMsg] = useState<string | null>(null);
+  const [exportStatus, setExportStatus] = useState<{ label: string; path?: string; isError?: boolean } | null>(null);
   const central = s.is_central;
 
   const spec = useMutation({
@@ -36,23 +37,23 @@ export function Settings({ s }: { s: Snapshot }) {
   });
   const exp = useMutation({
     mutationFn: (kind: string) => invoke<string>("save_export", { kind }),
-    onSuccess: (p) => setMsg(`ذخیره شد: ${p}`),
-    onError: (e) => setMsg(String(e)),
+    onSuccess: (p, kind) => setExportStatus({ label: kind === "summary" ? "فایل خلاصه دانشجوها (CSV) ذخیره شد:" : "فایل همه رویدادها (CSV) ذخیره شد:", path: p }),
+    onError: (e) => setExportStatus({ label: String(e), isError: true }),
   });
   const expAll = useMutation({
     mutationFn: () => invoke<string>("export_all_data_zip"),
-    onSuccess: (p) => setMsg(`زیپ کامل داده‌ها ذخیره شد: ${p}`),
-    onError: (e) => setMsg(String(e)),
+    onSuccess: (p) => setExportStatus({ label: "زیپ کامل داده‌ها ذخیره شد:", path: p }),
+    onError: (e) => setExportStatus({ label: String(e), isError: true }),
   });
   const expReports = useMutation({
     mutationFn: () => invoke<string>("export_reports_zip"),
-    onSuccess: (p) => setMsg(`زیپ گزارش‌ها ذخیره شد: ${p}`),
-    onError: (e) => setMsg(String(e)),
+    onSuccess: (p) => setExportStatus({ label: "زیپ گزارش‌ها ذخیره شد:", path: p }),
+    onError: (e) => setExportStatus({ label: String(e), isError: true }),
   });
   const expUploads = useMutation({
     mutationFn: () => invoke<[number, string]>("export_all_uploads"),
-    onSuccess: ([n, p]) => setMsg(`${n} فایل آپلودی در زیپ ذخیره شد: ${p}`),
-    onError: (e) => setMsg(String(e)),
+    onSuccess: ([n, p]) => setExportStatus({ label: `${n} فایل آپلودی در زیپ ذخیره شد:`, path: p }),
+    onError: (e) => setExportStatus({ label: String(e), isError: true }),
   });
 
   return (
@@ -146,22 +147,34 @@ export function Settings({ s }: { s: Snapshot }) {
 
       <Card>
         <CardHeader><CardTitle>خروجی</CardTitle></CardHeader>
-        <CardContent className="flex flex-wrap gap-2">
-          <Button
-            variant="danger"
-            className="mr-auto order-last"
-            onClick={() =>
-              confirm("خروج از این آزمون؟ کلیدها، لیست دانشجوها و همه رویدادهای این دستگاه پاک می‌شود (پیش‌فرض‌های ذخیره‌شده می‌مانند). اول خروجی CSV بگیرید.") &&
-              invoke("reset_exam").then(async () => useStore.getState().setSnap(await invoke("get_snapshot")))
-            }
-          >
-            خروج و پاک‌کردن آزمون
-          </Button>
-          <Button onClick={() => expAll.mutate()} disabled={expAll.isPending}><Download className="size-3.5" /> دانلود همه داده‌ها (ZIP کامل)</Button>
-          <Button variant="outline" onClick={() => expReports.mutate()} disabled={expReports.isPending}><Download className="size-3.5" /> دانلود گزارش‌ها بدون فایل (ZIP)</Button>
-          <Button variant="outline" onClick={() => expUploads.mutate()} disabled={expUploads.isPending}><Download className="size-3.5" /> دانلود فایل‌های آپلودی (ZIP)</Button>
-          <Button variant="outline" onClick={() => exp.mutate("summary")}><Download className="size-3.5" /> خلاصه دانشجوها (CSV)</Button>
-          <Button variant="outline" onClick={() => exp.mutate("events")}><Download className="size-3.5" /> همه رویدادها (CSV)</Button>
+        <CardContent className="space-y-3">
+          {exportStatus && (
+            <div className={`rounded-md border p-2.5 text-xs space-y-1 ${exportStatus.isError ? "border-danger/40 bg-danger/10 text-danger" : "border-ok/40 bg-ok/10 text-ok"}`}>
+              <div className="font-medium">{exportStatus.label}</div>
+              {exportStatus.path && (
+                <div className="num select-all break-all rounded bg-background/70 px-2 py-1 text-foreground" dir="ltr">
+                  {exportStatus.path}
+                </div>
+              )}
+            </div>
+          )}
+          <div className="flex flex-wrap gap-2">
+            <Button
+              variant="danger"
+              className="mr-auto order-last"
+              onClick={() =>
+                confirm("خروج از این آزمون؟ کلیدها، لیست دانشجوها و همه رویدادهای این دستگاه پاک می‌شود (پیش‌فرض‌های ذخیره‌شده می‌مانند). اول خروجی CSV بگیرید.") &&
+                invoke("reset_exam").then(async () => useStore.getState().setSnap(await invoke("get_snapshot")))
+              }
+            >
+              خروج و پاک‌کردن آزمون
+            </Button>
+            <Button onClick={() => expAll.mutate()} disabled={expAll.isPending}><Download className="size-3.5" /> دانلود همه داده‌ها (ZIP کامل)</Button>
+            <Button variant="outline" onClick={() => expReports.mutate()} disabled={expReports.isPending}><Download className="size-3.5" /> دانلود گزارش‌ها بدون فایل (ZIP)</Button>
+            <Button variant="outline" onClick={() => expUploads.mutate()} disabled={expUploads.isPending}><Download className="size-3.5" /> دانلود فایل‌های آپلودی (ZIP)</Button>
+            <Button variant="outline" onClick={() => exp.mutate("summary")}><Download className="size-3.5" /> خلاصه دانشجوها (CSV)</Button>
+            <Button variant="outline" onClick={() => exp.mutate("events")}><Download className="size-3.5" /> همه رویدادها (CSV)</Button>
+          </div>
         </CardContent>
       </Card>
     </div>
