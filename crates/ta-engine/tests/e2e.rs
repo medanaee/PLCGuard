@@ -532,7 +532,7 @@ async fn pause_and_resume_exam_allows_closing_without_penalty() {
     central.resume_exam().unwrap();
     wait_for("resumed on TA2", || ta2.snapshot().phase == "running").await;
     let a2 = student(&room, "810101234", &addrs, "pause");
-    wait_for("reconnected", || a2.state().accepted && a2.state().phase == "running").await;
+    wait_for("reconnected", || a2.state().accepted && a2.state().phase == "running" && a2.state().tas.iter().filter(|t| t.connected).count() >= 2).await;
     a2.inject_firewall_state(true);
     wait_for("online again", || central.snapshot().students.iter().any(|x| x.id == "810101234" && x.status == "online" && x.gaps_long == 0 && x.violations == 0)).await;
 }

@@ -72,6 +72,7 @@ pub(crate) struct Exam {
 #[derive(Default, Clone)]
 pub(crate) struct StudentRt {
     pub session: String,
+    pub last_hello_session: String,
     pub host: String,
     pub os: String,
     pub hwid: String,
@@ -407,9 +408,13 @@ impl Inner {
             }
             "gap_short" => rt.gaps_short += 1,
             // a new session of the app: whatever its firewall did before says nothing about now
+            // (ignore duplicate hello events from the same session connecting to a second TA)
             "hello" => {
-                rt.firewall = None;
-                rt.selftest = None;
+                if rt.last_hello_session != r.session {
+                    rt.last_hello_session = r.session.clone();
+                    rt.firewall = None;
+                    rt.selftest = None;
+                }
             }
             "hwid_bind" => {
                 drop(s);
