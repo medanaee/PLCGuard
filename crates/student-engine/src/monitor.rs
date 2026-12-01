@@ -82,6 +82,15 @@ impl AllowedIps {
         }
         self.seen.retain(|_, (t, _)| t.elapsed() < Self::KEEP);
     }
+    /// Drop cached IPs for domains that are no longer in the allow-list.
+    pub fn retain_domains(&mut self, domains: &[String]) {
+        let keep: HashSet<String> = domains
+            .iter()
+            .map(|d| d.trim().trim_start_matches("*.").to_lowercase())
+            .filter(|d| !d.is_empty())
+            .collect();
+        self.seen.retain(|_, (_, name)| keep.contains(name));
+    }
     pub fn contains(&self, ip: &IpAddr) -> bool {
         self.seen.contains_key(ip)
     }

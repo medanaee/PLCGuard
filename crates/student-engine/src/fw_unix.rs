@@ -44,8 +44,8 @@ fn nft_script(r: &Rules) -> String {
         "add table inet plcguard\n\
          delete table inet plcguard\n\
          table inet plcguard {{\n\
-           set allow4 {{ type ipv4_addr; flags interval; {} }}\n\
-           set allow6 {{ type ipv6_addr; flags interval; {} }}\n\
+           set allow4 {{ type ipv4_addr; flags interval; auto-merge; {} }}\n\
+           set allow6 {{ type ipv6_addr; flags interval; auto-merge; {} }}\n\
            set dns4 {{ type ipv4_addr; {} }}\n\
            set dns6 {{ type ipv6_addr; {} }}\n\
            chain plc_output {{\n\
@@ -194,13 +194,19 @@ pub fn system_dns() -> Vec<IpAddr> {
         }
     }
     #[cfg(not(target_os = "macos"))]
-    for f in ["/etc/resolv.conf", "/run/systemd/resolve/resolv.conf"] {
-        if let Ok(t) = std::fs::read_to_string(f) {
-            for l in t.lines().filter(|l| l.trim_start().starts_with("nameserver")) {
-                out.extend(parse_ips(l.trim_start().trim_start_matches("nameserver")));
+    {
+        for f in ["/etc/resolv.conf", "/run/systemd/resolve/resolv.conf"] {
+            if let Ok(t) = std::fs::read_to_string(f) {
+                for l in t.lines().filter(|l| l.trim_start().starts_with("nameserver")) {
+                    out.extend(parse_ips(l.trim_start().trim_start_matches("nameserver")));
+                }
             }
         }
+        if let Some(t) = run("resolvectl", &["dns"]) {
+            out.extend(parse_ips(&t));
+        }
     }
+    out.sort();
     out.dedup();
     out
 }

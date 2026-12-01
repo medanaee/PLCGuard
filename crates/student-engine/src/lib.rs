@@ -109,6 +109,7 @@ struct Shared {
     fw_wanted: AtomicBool,
     fw_rules: Mutex<fw::Rules>,
     fw_since: Mutex<Option<Instant>>,
+    spec_notify: tokio::sync::Notify,
     allowed: Arc<Mutex<monitor::AllowedIps>>,
     offline_active: AtomicBool,
     offline_log: Mutex<offline::Log>,
@@ -167,6 +168,7 @@ impl Shared {
                         u.exam_name = n;
                         u.allowlist = l;
                     });
+                    self.spec_notify.notify_one();
                 }
             }
             TaPayload::State { phase, .. } => {
@@ -266,6 +268,7 @@ impl StudentEngine {
             fw_wanted: AtomicBool::new(false),
             fw_rules: Mutex::new(fw::Rules::default()),
             fw_since: Mutex::new(None),
+            spec_notify: tokio::sync::Notify::new(),
             allowed: Arc::new(Mutex::new(monitor::AllowedIps::default())),
             offline_active: AtomicBool::new(false),
             offline_log: Mutex::new(offline::Log::default()),

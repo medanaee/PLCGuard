@@ -33,10 +33,12 @@ async fn build_rules(sh: &Arc<Shared>) -> Result<Rules, String> {
             None => domains.push(a.clone()),
         }
     }
+    let d2 = domains.clone();
     // resolving can take a while: keep it off the async threads
-    let found = tokio::task::spawn_blocking(move || monitor::resolve(&domains)).await.unwrap_or_default();
+    let found = tokio::task::spawn_blocking(move || monitor::resolve(&d2)).await.unwrap_or_default();
     let ips = {
         let mut al = sh.allowed.lock().unwrap_or_else(|e| e.into_inner());
+        al.retain_domains(&domains);
         al.merge(found); // remembers addresses for a while, CDNs rotate them
         al.snapshot()
     };
@@ -208,7 +210,10 @@ pub async fn resend_pending_logs(sh: Arc<Shared>) {
 pub async fn fw_loop(sh: Arc<Shared>) {
     let mut reported_off = false;
     loop {
-        sleep(Duration::from_secs(15)).await;
+        tokio::select! {
+            _ = sleep(Duration::from_secs(15)) => {}
+            _ = sh.spec_notify.notified() => {}
+        }
         if !sh.fw_wanted.load(Ordering::SeqCst) {
             reported_off = false;
             continue;
