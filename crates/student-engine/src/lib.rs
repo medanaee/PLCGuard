@@ -3,6 +3,7 @@ pub mod fw;
 pub mod monitor;
 pub mod netwatch;
 pub mod offline;
+pub mod vm_guest;
 pub mod vpn;
 
 use plcguard_core::crypto::{normalise_room_code, room_matches, student_key, verify, HexBytes, Identity, Nonce16, PubKey};
@@ -31,6 +32,10 @@ pub struct StudentConfig {
     pub data_dir: std::path::PathBuf,
     /// Load testing only: no local monitors and no mDNS, just the TA connections and heartbeats.
     pub light: bool,
+    /// Tests only (CI runners run inside VMs): skip the guest-VM refusal check.
+    pub allow_vm: bool,
+    /// Tests only: override the detected Wi-Fi AP BSSID.
+    pub bssid_override: Option<Option<String>>,
 }
 
 #[derive(Clone, Debug, Serialize, Default)]
@@ -229,6 +234,11 @@ impl StudentEngine {
         if !valid_student_id(&cfg.student_id) {
             return Err("شماره دانشجویی باید به شکل 81XXXXXXX باشد".into());
         }
+        if !cfg.light && !cfg.allow_vm {
+            if let Some(vm) = vm_guest::detect() {
+                return Err(format!("اجرا روی ماشین مجازی (VM) مجاز نیست ({vm}). لطفاً برنامه را روی سیستم اصلی اجرا کنید."));
+            }
+        }
         let key = student_key(&cfg.room_code, &cfg.student_id);
         let (tx, _) = broadcast::channel(1024);
         let sh = Arc::new(Shared {
@@ -288,6 +298,66 @@ impl StudentEngine {
 
     pub fn state(&self) -> UiState {
         self.sh.ui.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Automatically closes unauthorized apps for `kind` ("vpn" | "ai" | "vm" | "all")
+    /// and immediately refreshes the corresponding UI findings.
+    pub async fn close_unauthorized(&self, kind: &str) -> vpn::CloseResult {
+        let sh = self.sh.clone();
+        let (vpn_list, ai_list, vm_list) = {
+            let sp = sh.spec.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                sp.as_ref().map(|s| s.vpn_procs.iter().map(|p| p.to_lowercase()).collect()).unwrap_or_else(default_vpn),
+                sp.as_ref().map(|s| s.ai_procs.iter().map(|p| p.to_lowercase()).collect()).unwrap_or_else(default_ai_procs),
+                sp.as_ref().map(|s| s.vm_procs.iter().map(|p| p.to_lowercase()).collect()).unwrap_or_else(default_vm_procs),
+            )
+        };
+        let k = kind.to_string();
+        let (res, new_vpn, new_ai, new_vm) = tokio::task::spawn_blocking(move || {
+            let mut merged = vpn::CloseResult::default();
+            let mut merge = |r: vpn::CloseResult| {
+                for x in r.killed {
+                    if !merged.killed.contains(&x) {
+                        merged.killed.push(x);
+                    }
+                }
+                for x in r.failed {
+                    if !merged.failed.contains(&x) {
+                        merged.failed.push(x);
+                    }
+                }
+                merged.proxy_disabled |= r.proxy_disabled;
+            };
+            if k == "vpn" || k == "all" {
+                merge(vpn::close_vpn(&vpn_list));
+            }
+            if k == "ai" || k == "all" {
+                merge(vpn::close_procs(&ai_list));
+            }
+            if k == "vm" || k == "all" {
+                merge(vpn::close_procs(&vm_list));
+            }
+            std::thread::sleep(Duration::from_millis(300));
+            let nv = (k == "vpn" || k == "all").then(|| vpn::detect(&vpn_list));
+            let na = (k == "ai" || k == "all").then(|| vpn::detect_ai(&ai_list));
+            let nvm = (k == "vm" || k == "all").then(|| vpn::detect_vm(&vm_list));
+            (merged, nv, na, nvm)
+        })
+        .await
+        .unwrap_or_default();
+
+        sh.update_ui(|u| {
+            if let Some(v) = new_vpn {
+                u.vpn = v;
+            }
+            if let Some(a) = new_ai {
+                u.ai = a;
+            }
+            if let Some(m) = new_vm {
+                u.vm = m;
+            }
+        });
+        res
     }
 
     /// Self-test hook: behaves exactly as if the monitor had flagged a connection.
@@ -426,6 +496,14 @@ async fn connect_once(sh: &Arc<Shared>, addr: &str) -> Result<(), Box<dyn std::e
 
     // Subscribe before taking the outbox snapshot so nothing is lost.
     let mut live = sh.tx.subscribe();
+    let bssid = match &sh.cfg.bssid_override {
+        Some(v) => v.clone(),
+        None if sh.cfg.light => None,
+        None => tokio::task::spawn_blocking(netwatch::current_bssid).await.ok().flatten(),
+    };
+    if sh.stopping.load(Ordering::SeqCst) {
+        return bail("بسته شد");
+    }
     let hello = Envelope::build(
         &sh.key,
         &sh.sess,
@@ -439,6 +517,7 @@ async fn connect_once(sh: &Arc<Shared>, addr: &str) -> Result<(), Box<dyn std::e
             os: std::env::consts::OS.into(),
             app_ver: sh.cfg.app_ver.clone(),
             privileged: fw::is_admin(),
+            bssid,
         },
         true,
     );

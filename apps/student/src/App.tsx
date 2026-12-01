@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { QueryClient, QueryClientProvider, useMutation, useQuery } from "@tanstack/react-query";
 import { Badge, Button, Card, CardContent, CardHeader, CardTitle, Input, Label, cn } from "@plcguard/ui";
-import { Lock, ShieldAlert, ShieldCheck, Wifi, WifiOff } from "lucide-react";
+import { Lock, ShieldAlert, ShieldCheck, Wifi, WifiOff, XCircle } from "lucide-react";
 import { useStore, type UiState } from "./store";
 
 const qc = new QueryClient();
@@ -18,9 +18,43 @@ const phaseLabel: Record<UiState["phase"], string> = {
 
 // ------------------------------------------------------------------ notices
 
+type CloseResult = { killed: string[]; failed: string[]; proxy_disabled: boolean };
+
 /** Big, impossible-to-miss notice shown while something has to be closed. */
-function Banner({ items, title, body }: { items: string[]; title: string; body: string }) {
+function Banner({
+  items,
+  title,
+  body,
+  kind,
+  onClosed,
+}: {
+  items: string[];
+  title: string;
+  body: string;
+  kind: "vpn" | "ai" | "vm";
+  onClosed?: () => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState<string | null>(null);
   if (items.length === 0) return null;
+
+  const closeAll = async () => {
+    setBusy(true);
+    setNote(null);
+    try {
+      const res = await invoke<CloseResult>("close_unauthorized", { kind });
+      if (res.failed.length > 0) {
+        setNote(`بستن بعضی موارد نیاز به دسترسی مدیر یا بستن دستی دارد: ${res.failed.join("، ")}`);
+      } else if (res.killed.length === 0 && !res.proxy_disabled) {
+        setNote("برخی موارد (مثل آداپتور تونل یا سرویس پس‌زمینه) باید دستی قطع شوند.");
+      }
+      onClosed?.();
+    } catch (e) {
+      setNote(String(e));
+    }
+    setBusy(false);
+  };
+
   return (
     <div className="rounded-lg border-2 border-danger bg-danger/10 p-5 text-center">
       <ShieldAlert className="mx-auto mb-2 size-12 text-danger" />
@@ -32,6 +66,28 @@ function Banner({ items, title, body }: { items: string[]; title: string; body: 
           <li key={i} className="rounded bg-danger/10 px-2 py-1">{i}</li>
         ))}
       </ul>
+      <Button variant="danger" size="sm" className="mt-3 w-full" disabled={busy} onClick={closeAll}>
+        <XCircle className="size-4" />
+        {busy ? "در حال بستن…" : "بستن خودکار برنامه‌های غیرمجاز"}
+      </Button>
+      {note && <p className="mt-2 text-xs text-danger">{note}</p>}
+    </div>
+  );
+}
+
+function VmGuestBanner({ reason }: { reason: string | null }) {
+  if (!reason) return null;
+  return (
+    <div className="rounded-lg border-2 border-danger bg-danger/10 p-5 text-center">
+      <ShieldAlert className="mx-auto mb-2 size-12 text-danger" />
+      <h2 className="text-xl font-bold text-danger">اجرا روی ماشین مجازی (VM) مجاز نیست</h2>
+      <p className="mt-2 text-sm font-semibold">این سیستم داخل ماشین مجازی شناسایی شد و امکان اتصال وجود ندارد.</p>
+      <p className="mt-1 text-xs text-muted-foreground">
+        لطفاً برنامه را مستقیماً روی سیستم‌عامل اصلی لپ‌تاپ اجرا کنید.
+      </p>
+      <div className="num mt-3 rounded bg-danger/10 px-2 py-1 text-xs text-danger" dir="ltr">
+        {reason}
+      </div>
     </div>
   );
 }
@@ -40,12 +96,12 @@ const VPN_BODY = "اتصال را قطع کنید و برنامه‌ی VPN/پر�
 const AI_BODY = "برنامه‌های هوش مصنوعی و ایجنت کدنویسی (مثل Claude Code، Cursor، Antigravity، Ollama) را کاملاً ببندید. اجرای آن‌ها در طول آزمون به TA گزارش می‌شود.";
 const VM_BODY = "ماشین مجازی و شبیه‌ساز (VirtualBox، VMware، WSL، Docker، BlueStacks …) را کاملاً ببندید. اجرای آن‌ها در طول آزمون به TA گزارش می‌شود.";
 
-function Notices({ vpn, ai, vm }: { vpn: string[]; ai: string[]; vm: string[] }) {
+function Notices({ vpn, ai, vm, onClosed }: { vpn: string[]; ai: string[]; vm: string[]; onClosed?: () => void }) {
   return (
     <>
-      <Banner items={vpn} title="VPN یا پروکسی روشن است" body={VPN_BODY} />
-      <Banner items={ai} title="نرم‌افزار agentic باز است" body={AI_BODY} />
-      <Banner items={vm} title="نرم‌افزار VM باز است" body={VM_BODY} />
+      <Banner items={vpn} title="VPN یا پروکسی روشن است" body={VPN_BODY} kind="vpn" onClosed={onClosed} />
+      <Banner items={ai} title="نرم‌افزار agentic باز است" body={AI_BODY} kind="ai" onClosed={onClosed} />
+      <Banner items={vm} title="نرم‌افزار VM باز است" body={VM_BODY} kind="vm" onClosed={onClosed} />
     </>
   );
 }
@@ -55,12 +111,13 @@ function Notices({ vpn, ai, vm }: { vpn: string[]; ai: string[]; vm: string[] })
 function Setup() {
   const found = useQuery({
     queryKey: ["findings"],
-    queryFn: () => invoke<{ vpn: string[]; ai: string[]; vm: string[] }>("vpn_status"),
+    queryFn: () => invoke<{ vpn: string[]; ai: string[]; vm: string[]; vm_guest: string | null }>("vpn_status"),
     refetchInterval: 4000,
   });
   const vpnItems = found.data?.vpn ?? [];
   const aiItems = found.data?.ai ?? [];
   const vmItems = found.data?.vm ?? [];
+  const vmGuest = found.data?.vm_guest ?? null;
   const [room, setRoom] = useState(() => localStorage.getItem("room") ?? "");
   const [sid, setSid] = useState(() => localStorage.getItem("sid") ?? "");
   const [manual, setManual] = useState("");
@@ -77,12 +134,13 @@ function Setup() {
     },
     onError: (e) => setErr(String(e)),
   });
-  const clean = vpnItems.length === 0 && aiItems.length === 0 && vmItems.length === 0;
+  const clean = !vmGuest && vpnItems.length === 0 && aiItems.length === 0 && vmItems.length === 0;
   const valid = ID_RE.test(sid.trim()) && room.trim().replace(/-/g, "").length >= 8 && clean;
 
   return (
     <div className="space-y-3">
-      <Notices vpn={vpnItems} ai={aiItems} vm={vmItems} />
+      <VmGuestBanner reason={vmGuest} />
+      <Notices vpn={vpnItems} ai={aiItems} vm={vmItems} onClosed={() => found.refetch()} />
       <Card>
         <CardHeader>
           <CardTitle>ورود به آزمون</CardTitle>

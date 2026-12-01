@@ -162,6 +162,7 @@ pub struct Snapshot {
     pub presence_tolerance_s: u32,
     pub silence_warn_s: u32,
     pub heartbeat_s: u32,
+    pub required_bssid: Option<String>,
     pub roster_count: usize,
     pub students: Vec<StudentRow>,
     pub alerts: Vec<Alert>,
@@ -582,12 +583,12 @@ impl Inner {
         let now = now_ms();
         let (hb, warn, grace) = self.spec_params();
         let tol_ms = self.presence_tol_ms();
-        let (name, allow) = self
+        let (name, allow, required_bssid) = self
             .spec
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .map(|(s, _)| (s.name.clone(), s.allowlist.clone()))
+            .map(|(s, _)| (s.name.clone(), s.allowlist.clone(), s.required_bssid.clone()))
             .unwrap_or_default();
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let phase = st.phase.clone();
@@ -676,6 +677,7 @@ impl Inner {
             presence_tolerance_s: (tol_ms / 1000) as u32,
             silence_warn_s: warn,
             heartbeat_s: hb,
+            required_bssid,
             roster_count: roster.len(),
             students,
             alerts: self.alerts.lock().unwrap_or_else(|e| e.into_inner()).iter().rev().take(200).cloned().collect(),

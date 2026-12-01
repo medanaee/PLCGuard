@@ -90,6 +90,7 @@ async fn start_session(app: AppHandle, st: State<'_, App>, room_code: String, st
             app_ver: env!("CARGO_PKG_VERSION").into(),
             data_dir: app.path().app_data_dir().map_err(|e| e.to_string())?,
             light: false,
+            ..Default::default()
         },
         sink,
     )?;
@@ -108,18 +109,53 @@ struct Findings {
     vpn: Vec<String>,
     ai: Vec<String>,
     vm: Vec<String>,
+    vm_guest: Option<String>,
 }
 
-/// VPN/proxy, AI-app and virtual-machine signs right now (first screen, before a session exists).
+/// VPN/proxy, AI-app, virtual-machine and guest-VM signs right now (first screen, before a session exists).
 #[tauri::command]
 async fn vpn_status() -> Findings {
     tauri::async_runtime::spawn_blocking(|| {
         use plcguard_core::protocol::{default_ai_procs, default_vm_procs, default_vpn};
-        use plcguard_student_engine::vpn;
-        Findings { vpn: vpn::detect(&default_vpn()), ai: vpn::detect_ai(&default_ai_procs()), vm: vpn::detect_vm(&default_vm_procs()) }
+        use plcguard_student_engine::{vm_guest, vpn};
+        Findings {
+            vpn: vpn::detect(&default_vpn()),
+            ai: vpn::detect_ai(&default_ai_procs()),
+            vm: vpn::detect_vm(&default_vm_procs()),
+            vm_guest: vm_guest::detect(),
+        }
     })
     .await
-    .unwrap_or(Findings { vpn: vec![], ai: vec![], vm: vec![] })
+    .unwrap_or(Findings { vpn: vec![], ai: vec![], vm: vec![], vm_guest: None })
+}
+
+/// Automatically closes unauthorized apps ("vpn" | "ai" | "vm" | "all").
+#[tauri::command]
+async fn close_unauthorized(st: State<'_, App>, kind: String) -> Result<plcguard_student_engine::vpn::CloseResult, String> {
+    let eng = st.engine.lock().unwrap().clone();
+    if let Some(e) = eng {
+        return Ok(e.close_unauthorized(&kind).await);
+    }
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        use plcguard_core::protocol::{default_ai_procs, default_vm_procs, default_vpn};
+        use plcguard_student_engine::vpn;
+        match kind.as_str() {
+            "vpn" => vpn::close_vpn(&default_vpn()),
+            "ai" => vpn::close_procs(&default_ai_procs()),
+            "vm" => vpn::close_procs(&default_vm_procs()),
+            _ => {
+                let mut r = vpn::close_vpn(&default_vpn());
+                for extra in [vpn::close_procs(&default_ai_procs()), vpn::close_procs(&default_vm_procs())] {
+                    r.killed.extend(extra.killed);
+                    r.failed.extend(extra.failed);
+                }
+                r
+            }
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(res)
 }
 
 fn engine(st: &State<'_, App>) -> Result<Arc<StudentEngine>, String> {
@@ -203,7 +239,7 @@ fn main() {
     }
     tauri::Builder::default()
         .manage(App::default())
-        .invoke_handler(tauri::generate_handler![start_session, get_state, relaunch_elevated, vpn_status, enable_firewall, run_selftest, request_offline, start_offline, finish_offline])
+        .invoke_handler(tauri::generate_handler![start_session, get_state, relaunch_elevated, vpn_status, close_unauthorized, enable_firewall, run_selftest, request_offline, start_offline, finish_offline])
         .on_window_event(|window, event| {
             if window.label() != "main" {
                 return;

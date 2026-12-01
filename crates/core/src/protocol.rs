@@ -110,6 +110,10 @@ pub struct ExamSpec {
     /// A stretch of absence (silence, app closed, firewall off) shorter than this is ignored when presence is computed.
     #[serde(default = "default_presence_tolerance")]
     pub presence_tolerance_s: u32,
+    /// Wi-Fi Access Point BSSID (lowercase "aa:bb:cc:dd:ee:ff") of the central TA.
+    /// When set, students must be connected to this exact Access Point to connect.
+    #[serde(default)]
+    pub required_bssid: Option<String>,
 }
 
 
@@ -276,7 +280,16 @@ impl Envelope {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum StudentMsg {
-    Hello { ta_nonce: Nonce16, host: String, os: String, app_ver: String, privileged: bool },
+    Hello {
+        ta_nonce: Nonce16,
+        host: String,
+        os: String,
+        app_ver: String,
+        privileged: bool,
+        /// Current Wi-Fi Access Point BSSID of the student machine, if connected to Wi-Fi.
+        #[serde(default)]
+        bssid: Option<String>,
+    },
     Heartbeat { connections: u32 },
     Violation {
         ip: String,

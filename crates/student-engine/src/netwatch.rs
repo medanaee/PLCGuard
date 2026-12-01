@@ -11,6 +11,8 @@ pub struct NetSnap {
     pub ifaces: BTreeMap<String, Vec<String>>,
     /// name of the Wi-Fi network, when it can be read
     pub ssid: Option<String>,
+    /// Access Point MAC address (BSSID), lowercase colon-separated, when it can be read
+    pub bssid: Option<String>,
 }
 
 fn kind_of(name: &str) -> &'static str {
@@ -43,8 +45,141 @@ pub fn snapshot() -> NetSnap {
             s.ifaces.insert(name.clone(), ips);
         }
     }
-    s.ssid = ssid();
+    let (ssid, bssid) = wifi_info();
+    s.ssid = ssid;
+    s.bssid = bssid;
     s
+}
+
+#[cfg(windows)]
+fn wifi_info() -> (Option<String>, Option<String>) {
+    let Some(t) = crate::fw::run("netsh", &["wlan", "show", "interfaces"]) else {
+        return (None, None);
+    };
+    let ssid = t.lines().find_map(|l| {
+        let l = l.trim();
+        if l.starts_with("SSID") && !l.starts_with("SSID name") {
+            l.split_once(':').and_then(|(_, v)| clean(v))
+        } else {
+            None
+        }
+    });
+    let bssid = parse_windows_bssid(&t);
+    (ssid, bssid)
+}
+
+#[cfg(not(windows))]
+fn wifi_info() -> (Option<String>, Option<String>) {
+    (ssid(), current_bssid())
+}
+
+/// Normalises a Wi-Fi Access Point BSSID (MAC address) to lowercase `aa:bb:cc:dd:ee:ff`.
+/// Handles `-` separators, `nmcli` escaped `\:` colons, and macOS single-digit octets.
+pub fn normalize_bssid(raw: &str) -> Option<String> {
+    let cleaned = raw.trim().replace("\\:", ":").replace('-', ":");
+    let parts: Vec<&str> = cleaned.split(':').collect();
+    if parts.len() != 6 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(6);
+    for p in parts {
+        if p.is_empty() || p.len() > 2 || !p.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let v = u8::from_str_radix(p, 16).ok()?;
+        out.push(format!("{v:02x}"));
+    }
+    let mac = out.join(":");
+    if mac == "00:00:00:00:00:00" {
+        return None;
+    }
+    Some(mac)
+}
+
+pub fn current_ssid() -> Option<String> {
+    ssid()
+}
+
+/// Parses `netsh wlan show interfaces` output for the AP BSSID line (works on Windows 10/11
+/// including 24H2 where the label is "AP BSSID" instead of "BSSID").
+pub fn parse_windows_bssid(text: &str) -> Option<String> {
+    text.lines().find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        if k.to_lowercase().contains("bssid") {
+            normalize_bssid(v)
+        } else {
+            None
+        }
+    })
+}
+
+#[cfg(windows)]
+pub fn current_bssid() -> Option<String> {
+    let t = crate::fw::run("netsh", &["wlan", "show", "interfaces"])?;
+    parse_windows_bssid(&t)
+}
+
+#[cfg(target_os = "macos")]
+pub fn current_bssid() -> Option<String> {
+    if let Some(t) = crate::fw::run("ipconfig", &["getsummary", "en0"]) {
+        if let Some(m) = t.lines().find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            (k.trim().eq_ignore_ascii_case("bssid")).then(|| normalize_bssid(v)).flatten()
+        }) {
+            return Some(m);
+        }
+    }
+    if let Some(t) = crate::fw::run(
+        "/System/Library/PrivateFrameworks/Apple80211.framework/Versions/Current/Resources/airport",
+        &["-I"],
+    ) {
+        if let Some(m) = t.lines().find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            (k.trim().eq_ignore_ascii_case("bssid")).then(|| normalize_bssid(v)).flatten()
+        }) {
+            return Some(m);
+        }
+    }
+    if let Some(t) = crate::fw::run("wdutil", &["info"]) {
+        if let Some(m) = t.lines().find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            (k.trim().eq_ignore_ascii_case("bssid")).then(|| normalize_bssid(v)).flatten()
+        }) {
+            return Some(m);
+        }
+    }
+    None
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn current_bssid() -> Option<String> {
+    if let Some(t) = crate::fw::run("iwgetid", &["-a", "-r"]) {
+        if let Some(m) = normalize_bssid(&t) {
+            return Some(m);
+        }
+    }
+    if let Some(t) = crate::fw::run("nmcli", &["-t", "-f", "active,bssid", "dev", "wifi"]) {
+        if let Some(m) = t.lines().find_map(|l| l.strip_prefix("yes:").and_then(normalize_bssid)) {
+            return Some(m);
+        }
+    }
+    if let Some(devs) = crate::fw::run("iw", &["dev"]) {
+        for line in devs.lines() {
+            if let Some(iface) = line.trim().strip_prefix("Interface ") {
+                if let Some(link) = crate::fw::run("iw", &["dev", iface.trim(), "link"]) {
+                    if let Some(m) = link.lines().find_map(|l| {
+                        let l = l.trim();
+                        l.strip_prefix("Connected to ")
+                            .and_then(|rest| rest.split_whitespace().next())
+                            .and_then(normalize_bssid)
+                    }) {
+                        return Some(m);
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn clean(t: &str) -> Option<String> {
@@ -110,6 +245,11 @@ pub fn diff(old: &NetSnap, new: &NetSnap) -> Vec<String> {
         (None, Some(b)) => out.push(format!("به وای‌فای «{b}» وصل شد")),
         _ => {}
     }
+    if let (Some(a), Some(b)) = (&old.bssid, &new.bssid) {
+        if a != b {
+            out.push(format!("اکسس پوینت وای‌فای عوض شد ({a} ← {b})"));
+        }
+    }
     out
 }
 
@@ -118,7 +258,19 @@ mod tests {
     use super::*;
 
     fn snap(ifs: &[(&str, &str)], ssid: Option<&str>) -> NetSnap {
-        NetSnap { ifaces: ifs.iter().map(|(n, ip)| (n.to_string(), vec![ip.to_string()])).collect(), ssid: ssid.map(String::from) }
+        NetSnap { ifaces: ifs.iter().map(|(n, ip)| (n.to_string(), vec![ip.to_string()])).collect(), ssid: ssid.map(String::from), bssid: None }
+    }
+
+    #[test]
+    fn bssid_normalisation_and_parsing() {
+        assert_eq!(normalize_bssid("AA:BB:CC:DD:EE:FF").as_deref(), Some("aa:bb:cc:dd:ee:ff"));
+        assert_eq!(normalize_bssid("aa-bb-cc-dd-ee-ff").as_deref(), Some("aa:bb:cc:dd:ee:ff"));
+        assert_eq!(normalize_bssid("AA\\:BB\\:CC\\:DD\\:EE\\:FF").as_deref(), Some("aa:bb:cc:dd:ee:ff"));
+        assert_eq!(normalize_bssid("0:a:bb:cc:dd:ee").as_deref(), Some("00:0a:bb:cc:dd:ee"));
+        assert_eq!(normalize_bssid("00:00:00:00:00:00"), None);
+        assert_eq!(normalize_bssid("<redacted>"), None);
+        let sample = "    SSID                   : UT-Wifi\r\n    AP BSSID               : D4:6E:0E:11:22:33\r\n";
+        assert_eq!(parse_windows_bssid(sample).as_deref(), Some("d4:6e:0e:11:22:33"));
     }
 
     #[test]

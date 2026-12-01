@@ -25,7 +25,16 @@ async fn wait_for<F: Fn() -> bool>(what: &str, f: F) {
 
 fn student(room: &str, id: &str, addrs: &[String], tag: &str) -> StudentEngine {
     StudentEngine::start(
-        StudentConfig { room_code: room.into(), student_id: id.into(), manual_addrs: addrs.to_vec(), app_ver: "t".into(), data_dir: dir(&format!("s-{tag}-{id}")), light: false },
+        StudentConfig {
+            room_code: room.into(),
+            student_id: id.into(),
+            manual_addrs: addrs.to_vec(),
+            app_ver: "t".into(),
+            data_dir: dir(&format!("s-{tag}-{id}")),
+            light: false,
+            allow_vm: true,
+            bssid_override: None,
+        },
         Arc::new(|_| {}),
     )
     .unwrap()
@@ -432,4 +441,49 @@ async fn leaving_the_reference_network_turns_the_screen_red_until_a_ta_clears_it
     .await;
     ta2.clear_overlay(Some("810101234".into())).unwrap();
     wait_for("frame gone", || a.state().overlay.is_none()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wifi_ap_bssid_must_match_central_ta() {
+    let (central, ta2, room, caddr) = two_tas("bssid").await;
+    central.set_roster("810101234,Ali\n810101235,Sara\n810101236,Reza").unwrap();
+    wait_for("roster", || ta2.snapshot().roster_count == 3).await;
+
+    // Central TA enforces a specific Wi-Fi Access Point BSSID; TA2 learns it via spec sync.
+    central.set_required_bssid(Some("AA:BB:CC:DD:EE:FF".into())).unwrap();
+    wait_for("bssid synced to TA2", || ta2.snapshot().required_bssid.as_deref() == Some("aa:bb:cc:dd:ee:ff")).await;
+
+    let addrs = vec![caddr, format!("127.0.0.1:{}", ta2.port())];
+    let make = |id: &str, bssid: Option<&str>| {
+        StudentEngine::start(
+            StudentConfig {
+                room_code: room.clone(),
+                student_id: id.into(),
+                manual_addrs: addrs.clone(),
+                app_ver: "t".into(),
+                data_dir: dir(&format!("s-bssid-{id}")),
+                light: false,
+                allow_vm: true,
+                bssid_override: Some(bssid.map(String::from)),
+            },
+            Arc::new(|_| {}),
+        )
+        .unwrap()
+    };
+
+    // 1. Different Access Point -> rejected
+    let wrong_ap = make("810101234", Some("11:22:33:44:55:66"));
+    wait_for("wrong AP rejected", || wrong_ap.state().reject_reason.is_some()).await;
+    assert!(!wrong_ap.state().accepted);
+    assert!(wrong_ap.state().reject_reason.unwrap().contains("اکسس پوینت"));
+
+    // 2. No Wi-Fi (e.g. Ethernet / hotspot off) -> rejected
+    let no_wifi = make("810101235", None);
+    wait_for("no Wi-Fi rejected", || no_wifi.state().reject_reason.is_some()).await;
+    assert!(!no_wifi.state().accepted);
+
+    // 3. Exact same Access Point as Central TA -> accepted by both TAs
+    let good = make("810101236", Some("aa-bb-cc-dd-ee-ff"));
+    wait_for("matching AP accepted", || good.state().accepted && good.state().tas.iter().filter(|t| t.connected).count() == 2).await;
+    assert!(good.state().reject_reason.is_none());
 }

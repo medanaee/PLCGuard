@@ -54,6 +54,11 @@ fn update_spec(st: State<'_, App>, allowlist: Vec<String>, grace_s: u32, toleran
 }
 
 #[tauri::command]
+fn refresh_required_bssid(st: State<'_, App>) -> Result<Option<String>, String> {
+    st.eng.refresh_required_bssid()
+}
+
+#[tauri::command]
 fn student_detail(st: State<'_, App>, student: String) -> StudentDetail {
     st.eng.student_detail(&student)
 }
@@ -142,7 +147,7 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            get_snapshot, default_allowlist, save_default_allowlist, student_detail, grant_offline, save_offline_log, create_exam, join_exam, decide_join, update_spec, set_roster, start_exam, end_exam, clear_overlay, add_peer, reset_exam, save_export
+            get_snapshot, default_allowlist, save_default_allowlist, student_detail, grant_offline, save_offline_log, create_exam, join_exam, decide_join, update_spec, refresh_required_bssid, set_roster, start_exam, end_exam, clear_overlay, add_peer, reset_exam, save_export
         ])
         .run(tauri::generate_context!())
         .expect("error while running PLCGuard TA");

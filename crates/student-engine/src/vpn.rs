@@ -191,3 +191,110 @@ pub fn detect_vm(vm_procs: &[String]) -> Vec<String> {
     }
     out
 }
+
+/// Summary of an automatic close attempt for unauthorized apps.
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct CloseResult {
+    pub killed: Vec<String>,
+    pub failed: Vec<String>,
+    pub proxy_disabled: bool,
+}
+
+fn kill_matching(sys: &System, list: &[String], extra_pids: &std::collections::HashSet<u32>) -> CloseResult {
+    let me = std::process::id();
+    let mut killed_set = std::collections::HashSet::new();
+    let mut failed_set = std::collections::HashSet::new();
+    let mut res = CloseResult::default();
+    for (pid, p) in sys.processes() {
+        let pid_u32 = pid.as_u32();
+        if pid_u32 == me || pid_u32 == 0 {
+            continue;
+        }
+        let name = p.name().to_string_lossy().to_string();
+        let matched = proc_listed(&name, list) || extra_pids.contains(&pid_u32);
+        if !matched {
+            continue;
+        }
+        let key = norm(&name);
+        if p.kill() {
+            if killed_set.insert(key) {
+                res.killed.push(name);
+            }
+        } else if failed_set.insert(key) {
+            res.failed.push(name);
+        }
+    }
+    res
+}
+
+fn proxy_listener_pids() -> std::collections::HashSet<u32> {
+    let mut pids = std::collections::HashSet::new();
+    let Ok(infos) = get_sockets_info(AddressFamilyFlags::IPV4 | AddressFamilyFlags::IPV6, ProtocolFlags::TCP) else { return pids };
+    for si in infos {
+        if let ProtocolSocketInfo::Tcp(t) = si.protocol_socket_info {
+            if t.state == TcpState::Listen && PROXY_PORTS.contains(&t.local_port) {
+                for &pid in &si.associated_pids {
+                    if pid != 0 {
+                        pids.insert(pid);
+                    }
+                }
+            }
+        }
+    }
+    pids
+}
+
+#[cfg(windows)]
+fn disable_system_proxy() -> bool {
+    use winreg::{enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE}, RegKey};
+    let Ok(k) = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey_with_flags("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings", KEY_READ | KEY_WRITE)
+    else {
+        return false;
+    };
+    let mut changed = false;
+    if k.get_value::<u32, _>("ProxyEnable").unwrap_or(0) == 1 && k.set_value("ProxyEnable", &0u32).is_ok() {
+        changed = true;
+    }
+    if !k.get_value::<String, _>("AutoConfigURL").unwrap_or_default().is_empty() && k.delete_value("AutoConfigURL").is_ok() {
+        changed = true;
+    }
+    changed
+}
+
+#[cfg(target_os = "macos")]
+fn disable_system_proxy() -> bool {
+    false
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn disable_system_proxy() -> bool {
+    if let Ok(out) = std::process::Command::new("gsettings").args(["get", "org.gnome.system.proxy", "mode"]).output() {
+        let mode = String::from_utf8_lossy(&out.stdout);
+        let mode = mode.trim().trim_matches('\'');
+        if !mode.is_empty() && mode != "none" {
+            return std::process::Command::new("gsettings")
+                .args(["set", "org.gnome.system.proxy", "mode", "none"])
+                .status()
+                .map_or(false, |s| s.success());
+        }
+    }
+    false
+}
+
+/// Closes running VPN/proxy apps, proxy port listeners, and disables system proxy when possible.
+pub fn close_vpn(vpn_procs: &[String]) -> CloseResult {
+    let mut sys = System::new();
+    sys.refresh_processes(ProcessesToUpdate::All, true);
+    let extra = proxy_listener_pids();
+    let mut res = kill_matching(&sys, vpn_procs, &extra);
+    res.proxy_disabled = disable_system_proxy();
+    res
+}
+
+/// Closes running processes matching `procs` (used for AI assistants or VM software).
+pub fn close_procs(procs: &[String]) -> CloseResult {
+    let mut sys = System::new();
+    sys.refresh_processes(ProcessesToUpdate::All, true);
+    kill_matching(&sys, procs, &std::collections::HashSet::new())
+}

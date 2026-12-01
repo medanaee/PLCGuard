@@ -87,7 +87,7 @@ async fn main() {
         .iter()
         .map(|id| {
             StudentEngine::start(
-                StudentConfig { room_code: room.clone(), student_id: id.clone(), manual_addrs: addrs.clone(), app_ver: "load".into(), data_dir: dir("s"), light: true },
+                StudentConfig { room_code: room.clone(), student_id: id.clone(), manual_addrs: addrs.clone(), app_ver: "load".into(), data_dir: dir("s"), light: true, ..Default::default() },
                 Arc::new(|_| {}),
             )
             .unwrap()

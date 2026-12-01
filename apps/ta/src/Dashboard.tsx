@@ -84,6 +84,11 @@ function Header({ s }: { s: Snapshot }) {
         <span className="flex items-center gap-1"><Users className="size-3.5" /><span className="num">{online}/{s.roster_count}</span> آنلاین</span>
         <span className={cn("flex items-center gap-1", bad && "font-semibold text-danger")}><AlertTriangle className="size-3.5" /><span className="num">{bad}</span> مشکل</span>
         <span className="text-muted-foreground">TAهای متصل: <span className="num">{s.peers.length + 1}</span></span>
+        {s.required_bssid && (
+          <span className="text-muted-foreground" title="اکسس پوینت وای‌فای الزامی TA مرکزی">
+            AP: <span className="num" dir="ltr">{s.required_bssid}</span>
+          </span>
+        )}
       </div>
       <div className="mr-auto flex gap-2">
         <Button variant="outline" size="sm" onClick={() => clearAll.mutate()}>

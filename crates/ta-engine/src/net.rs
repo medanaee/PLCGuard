@@ -105,8 +105,8 @@ async fn student_conn(inn: Arc<Inner>, s: TcpStream, cn: Nonce16, peer: SocketAd
     }
     let key = student_key(&ex.room, &sid);
     let msg = hello.decrypt(&key)?;
-    let (host, os, nonce_ok, precise) = match msg {
-        StudentMsg::Hello { ta_nonce: n, host, os, privileged, .. } => (host, os, n == ta_nonce, privileged),
+    let (host, os, nonce_ok, precise, student_bssid) = match msg {
+        StudentMsg::Hello { ta_nonce: n, host, os, privileged, bssid, .. } => (host, os, n == ta_nonce, privileged, bssid),
         _ => return bail("expected hello"),
     };
     let Some(spub) = hello.session_pub else { return bail("no session key") };
@@ -125,6 +125,32 @@ async fn student_conn(inn: Arc<Inner>, s: TcpStream, cn: Nonce16, peer: SocketAd
         write_frame(&mut wr, &verdict(false, why)).await?;
         inn.alert(&sid, "unknown", format!("تلاش با شماره‌ای که در لیست نیست ({})", peer.ip()), "warn");
         return Ok(());
+    }
+
+    // Enforce shared Wi-Fi Access Point (BSSID) with the central TA.
+    let required_bssid = inn
+        .spec
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|(s, _)| s.required_bssid.as_deref())
+        .and_then(plcguard_student_engine::netwatch::normalize_bssid);
+    if let Some(req) = required_bssid {
+        let got = student_bssid.as_deref().and_then(plcguard_student_engine::netwatch::normalize_bssid);
+        if got.as_deref() != Some(req.as_str()) {
+            let why = match &got {
+                None => format!("باید به همان اکسس پوینت وای‌فای TA مرکزی ({req}) متصل باشید؛ وای‌فای شناسایی نشد"),
+                Some(g) => format!("اکسس پوینت وای‌فای شما با TA مرکزی یکسان نیست (شما: {g}، موردنیاز: {req})"),
+            };
+            write_frame(&mut wr, &verdict(false, &why)).await?;
+            inn.alert(
+                &sid,
+                "wrong_ap",
+                format!("تلاش اتصال از اکسس پوینت متفاوت: {} (موردنیاز: {req})", got.as_deref().unwrap_or("بدون وای‌فای")),
+                "warn",
+            );
+            return Ok(());
+        }
     }
 
     // Register the session; detect duplicates / restarts.
