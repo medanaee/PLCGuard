@@ -725,10 +725,10 @@ function useMellowSound(active: boolean) {
     try {
       ctx = new AudioContext();
       master = ctx.createGain();
-      master.gain.value = 0.06;
+      master.gain.value = 0.35;
       const filter = ctx.createBiquadFilter();
       filter.type = "lowpass";
-      filter.frequency.value = 950;
+      filter.frequency.value = 1600;
       master.connect(filter).connect(ctx.destination);
 
       // Gentle pentatonic / Cmaj9 chord progression frequencies (Hz)
@@ -753,7 +753,7 @@ function useMellowSound(active: boolean) {
           osc.type = "sine";
           osc.frequency.setValueAtTime(freq, now + idx * 0.22);
           g.gain.setValueAtTime(0.0001, now + idx * 0.22);
-          g.gain.linearRampToValueAtTime(0.32, now + idx * 0.22 + 0.35);
+          g.gain.linearRampToValueAtTime(0.55, now + idx * 0.22 + 0.3);
           g.gain.exponentialRampToValueAtTime(0.0001, now + idx * 0.22 + 2.6);
           osc.connect(g).connect(master);
           osc.start(now + idx * 0.22);

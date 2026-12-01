@@ -263,7 +263,8 @@ impl Shared {
                 }
             }
             TaPayload::Signal { cmd_id, student_id, notify, blue_border, sound, ts_ms } => {
-                if student_id == self.cfg.student_id && (now_ms() - ts_ms).abs() < 10 * 60 * 1000 && self.seen_cmds.lock().unwrap_or_else(|e| e.into_inner()).insert(cmd_id.clone()) {
+                let for_me = student_id.is_empty() || student_id == "*" || student_id == self.cfg.student_id;
+                if for_me && (now_ms() - ts_ms).abs() < 10 * 60 * 1000 && self.seen_cmds.lock().unwrap_or_else(|e| e.into_inner()).insert(cmd_id.clone()) {
                     self.update_ui(|u| {
                         if let Some(b) = blue_border {
                             u.blue_border = b;

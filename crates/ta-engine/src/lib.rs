@@ -648,19 +648,39 @@ impl Inner {
             }
             TaPayload::Signal { cmd_id, student_id, notify, blue_border, sound, .. } => {
                 if self.seen_cmds.lock().unwrap_or_else(|e| e.into_inner()).insert(cmd_id) {
-                    {
-                        let mut s = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-                        let rt = s.entry(student_id.clone()).or_default();
-                        if let Some(b) = blue_border {
-                            rt.blue_border = b;
+                    let is_all = student_id.is_empty() || student_id == "*";
+                    if is_all {
+                        {
+                            let mut s = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+                            for rt in s.values_mut() {
+                                if let Some(b) = blue_border {
+                                    rt.blue_border = b;
+                                }
+                                if let Some(snd) = sound {
+                                    rt.sound = snd;
+                                }
+                            }
                         }
-                        if let Some(snd) = sound {
-                            rt.sound = snd;
+                        if let Some(msg) = notify {
+                            if !msg.trim().is_empty() {
+                                self.alert("", "ta_notify", format!("نوتیف همگانی ارسال شد: {msg}"), "info");
+                            }
                         }
-                    }
-                    if let Some(msg) = notify {
-                        if !msg.trim().is_empty() {
-                            self.synced_event(&student_id, "ta_notify", serde_json::json!({ "detail": msg }));
+                    } else {
+                        {
+                            let mut s = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+                            let rt = s.entry(student_id.clone()).or_default();
+                            if let Some(b) = blue_border {
+                                rt.blue_border = b;
+                            }
+                            if let Some(snd) = sound {
+                                rt.sound = snd;
+                            }
+                        }
+                        if let Some(msg) = notify {
+                            if !msg.trim().is_empty() {
+                                self.synced_event(&student_id, "ta_notify", serde_json::json!({ "detail": msg }));
+                            }
                         }
                     }
                     true

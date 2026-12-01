@@ -455,12 +455,21 @@ pub fn proof_bytes(a: &Nonce16, b: &Nonce16) -> Vec<u8> {
     v
 }
 
-/// Desktop AI assistants / coding agents / local model runners (lowercase, no ".exe").
+/// Desktop AI assistants / coding agents / local LLM runners (lowercase, no ".exe").
 pub fn default_ai_procs() -> Vec<String> {
     [
-        "claude", "claude code", "cursor", "windsurf", "antigravity", "codex", "aider", "ollama", "ollama app", "lm studio", "lmstudio", "jan",
-        "gpt4all", "koboldcpp", "llama-server", "llama-cli", "chatgpt", "copilot", "copilotapp", "perplexity", "msty", "anythingllm",
-        "trae", "kiro", "opencode",
+        // Coding agents & desktop AI apps
+        "claude", "claude code", "cursor", "windsurf", "antigravity", "codex", "aider", "chatgpt", "copilot", "copilotapp", "perplexity",
+        "trae", "kiro", "opencode", "goose", "chatbox", "cherry studio", "cherrystudio",
+        // Local LLM runners & inference servers (work offline even with firewall on!)
+        "ollama", "ollama app", "ollama_llama_server",
+        "lm studio", "lmstudio", "lms",
+        "llama-server", "llama-cli", "llama-run", "llama-simple", "llamafile",
+        "koboldcpp", "koboldcpp_nocuda", "koboldcpp_cu12",
+        "jan", "cortex", "cortex-server",
+        "gpt4all", "gpt4all-chat",
+        "msty", "anythingllm", "anythingllm desktop",
+        "local-ai", "localai", "open-webui", "vllm", "tabby", "ramalama", "exo", "mlx_lm", "sglang", "text-generation-launcher",
     ]
     .iter()
     .map(|s| s.to_string())

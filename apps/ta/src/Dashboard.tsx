@@ -65,6 +65,9 @@ function Header({ s }: { s: Snapshot }) {
   const resume = useMutation({ mutationFn: () => invoke("resume_exam") });
   const end = useMutation({ mutationFn: () => invoke("end_exam") });
   const clearAll = useMutation({ mutationFn: () => invoke("clear_overlay", { student: null }) });
+  const notifyAll = useMutation({
+    mutationFn: (text: string) => invoke("signal_student", { student: "*", notify: text, blueBorder: null, sound: null }),
+  });
   const online = s.students.filter((x) => x.status === "online").length;
   const bad = s.students.filter((x) => ["violation", "suspect", "closed", "absent"].includes(x.status)).length;
 
@@ -95,6 +98,16 @@ function Header({ s }: { s: Snapshot }) {
         )}
       </div>
       <div className="mr-auto flex gap-2">
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={() => {
+            const text = prompt("متن نوتیفیکیشن همگانی برای همه دانشجوها:");
+            if (text && text.trim()) notifyAll.mutate(text.trim());
+          }}
+        >
+          <Bell className="size-3.5" /> نوتیف به همه
+        </Button>
         <Button variant="outline" size="sm" onClick={() => clearAll.mutate()}>
           <Eraser className="size-3.5" /> بستن همه قرمزها
         </Button>

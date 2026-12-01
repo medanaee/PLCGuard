@@ -162,6 +162,9 @@ mod tests {
     }
 }
 
+/// Dedicated default ports of local LLM servers (Ollama 11434, LM Studio 1234, GPT4All 4891, KoboldCpp 5001).
+const LLM_PORTS: [u16; 4] = [11434, 1234, 4891, 5001];
+
 /// AI assistants / coding agents / local model runners that are running right now.
 pub fn detect_ai(ai_procs: &[String]) -> Vec<String> {
     let mut sys = System::new();
@@ -172,6 +175,19 @@ pub fn detect_ai(ai_procs: &[String]) -> Vec<String> {
         let name = p.name().to_string_lossy().to_string();
         if proc_listed(&name, ai_procs) && seen.insert(norm(&name)) {
             out.push(format!("برنامه هوش مصنوعی در حال اجرا: {name}"));
+        }
+    }
+    // Also catch local LLM servers listening on their default ports even if the executable was renamed.
+    if let Ok(infos) = get_sockets_info(AddressFamilyFlags::IPV4 | AddressFamilyFlags::IPV6, ProtocolFlags::TCP) {
+        let mut seen_ports = std::collections::HashSet::new();
+        for si in infos {
+            if let ProtocolSocketInfo::Tcp(t) = si.protocol_socket_info {
+                if t.state == TcpState::Listen && LLM_PORTS.contains(&t.local_port) && seen_ports.insert(t.local_port) {
+                    let pid = si.associated_pids.first().copied().unwrap_or(0);
+                    let name = sys.process(Pid::from_u32(pid)).map(|p| p.name().to_string_lossy().to_string()).unwrap_or_else(|| "?".into());
+                    out.push(format!("سرور مدل لوکال روی پورت {} باز است ({name})", t.local_port));
+                }
+            }
         }
     }
     out

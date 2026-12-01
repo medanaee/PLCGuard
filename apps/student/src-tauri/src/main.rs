@@ -12,7 +12,60 @@ struct App {
 
 static OVERLAY_ON: AtomicBool = AtomicBool::new(false);
 static VPN_ON: AtomicBool = AtomicBool::new(false);
+static SOUND_ON: AtomicBool = AtomicBool::new(false);
 static LAST_NOTIFY_ID: std::sync::LazyLock<Mutex<String>> = std::sync::LazyLock::new(|| Mutex::new(String::new()));
+
+/// Unmutes and raises the OS master output volume to 100% before playing the mellow TA alert melody.
+fn unmute_and_max_volume() {
+    std::thread::spawn(|| {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            // VK_VOLUME_UP (0xAF = 175) both unmutes and steps volume up by 2% per press -> 50 presses = 100%.
+            let script = "$w = New-Object -ComObject WScript.Shell; 1..50 | ForEach-Object { $w.SendKeys([char]175) }";
+            let _ = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", script])
+                .creation_flags(0x0800_0000)
+                .status();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = std::process::Command::new("osascript")
+                .args(["-e", "set volume output muted false", "-e", "set volume output volume 100"])
+                .status();
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            if let Ok(sudo_user) = std::env::var("SUDO_USER") {
+                let u = sudo_user.trim();
+                if !u.is_empty() && u != "root" {
+                    let uid = std::process::Command::new("id")
+                        .args(["-u", u])
+                        .output()
+                        .ok()
+                        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                        .unwrap_or_default();
+                    if !uid.is_empty() {
+                        let xdg = format!("XDG_RUNTIME_DIR=/run/user/{uid}");
+                        let _ = std::process::Command::new("sudo")
+                            .args(["-u", u, "env", &xdg, "pactl", "set-sink-mute", "@DEFAULT_SINK@", "0"])
+                            .status();
+                        let _ = std::process::Command::new("sudo")
+                            .args(["-u", u, "env", &xdg, "pactl", "set-sink-volume", "@DEFAULT_SINK@", "100%"])
+                            .status();
+                        let _ = std::process::Command::new("sudo")
+                            .args(["-u", u, "env", &xdg, "amixer", "-q", "sset", "Master", "100%", "unmute"])
+                            .status();
+                        return;
+                    }
+                }
+            }
+            let _ = std::process::Command::new("pactl").args(["set-sink-mute", "@DEFAULT_SINK@", "0"]).status();
+            let _ = std::process::Command::new("pactl").args(["set-sink-volume", "@DEFAULT_SINK@", "100%"]).status();
+            let _ = std::process::Command::new("amixer").args(["-q", "sset", "Master", "100%", "unmute"]).status();
+        }
+    });
+}
 
 /// Sends a native OS notification (Windows Toast, macOS Notification Center, Linux notify-send under SUDO_USER).
 fn send_os_notification(body: &str) {
@@ -160,6 +213,10 @@ async fn start_session(app: AppHandle, st: State<'_, App>, room_code: String, st
                     send_os_notification(msg);
                 }
             }
+        }
+        let sound_now = !s.finished && s.sound;
+        if SOUND_ON.swap(sound_now, Ordering::SeqCst) != sound_now && sound_now {
+            unmute_and_max_volume();
         }
         let show_overlay = !s.finished && (s.accepted || s.overlay.is_some() || s.blue_border);
         if show_overlay {

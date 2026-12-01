@@ -1,9 +1,9 @@
 import { useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useMutation, useQuery } from "@tanstack/react-query";
-import { ArrowRight, Bell, Monitor, Volume2, VolumeX } from "lucide-react";
+import { ArrowRight, Bell, Download, Monitor, Upload, Volume2, VolumeX } from "lucide-react";
 import { Badge, Button, Card, CardContent, CardHeader, CardTitle, Input, cn } from "@plcguard/ui";
-import type { EventView, StudentDetail } from "./store";
+import { useStore, type EventView, type StudentDetail } from "./store";
 
 const KIND: Record<string, { label: string; tone: "danger" | "warn" | "neutral" | "info" }> = {
   violation: { label: "تخلف", tone: "danger" },
@@ -116,6 +116,18 @@ export function StudentPage({ id, onBack }: { id: string; onBack: () => void }) 
     onSuccess: (p) => setMsg(`لاگ رمزگشایی و ذخیره شد: ${p}`),
     onError: (e) => setMsg(String(e)),
   });
+  const exportOneFile = useMutation({
+    mutationFn: (fileId: string) => invoke<string>("export_upload", { fileId }),
+    onSuccess: (p) => setMsg(`رمزگشایی و ذخیره شد: ${p}`),
+    onError: (e) => setMsg(String(e)),
+  });
+  const exportAllFiles = useMutation({
+    mutationFn: () => invoke<[number, string]>("export_student_uploads_zip", { studentId: id }),
+    onSuccess: ([n, p]) => setMsg(`${n} فایل این دانشجو در زیپ ذخیره شد: ${p}`),
+    onError: (e) => setMsg(String(e)),
+  });
+  const studentFiles = useStore((st) => st.snap?.uploaded_files.filter((u) => u.student_id === id) ?? []);
+  const fmtSize = (n: number) => (n < 1024 ? `${n} B` : n < 1024 * 1024 ? `${(n / 1024).toFixed(1)} KB` : `${(n / (1024 * 1024)).toFixed(2)} MB`);
 
   const d = q.data;
   const gone = d ? absences(d) : [];
@@ -212,6 +224,38 @@ export function StudentPage({ id, onBack }: { id: string; onBack: () => void }) 
                   {d.sound ? "قطع آهنگ ملایم" : "پخش آهنگ ملایم"}
                 </Button>
               </div>
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader>
+              <CardTitle>فایل‌های آپلودی این دانشجو</CardTitle>
+              <div className="flex items-center gap-2">
+                <Badge tone="neutral">{studentFiles.length} فایل</Badge>
+                {studentFiles.length > 0 && (
+                  <Button size="sm" variant="outline" disabled={exportAllFiles.isPending} onClick={() => exportAllFiles.mutate()}>
+                    <Download className="size-3.5" /> دانلود همه (ZIP)
+                  </Button>
+                )}
+              </div>
+            </CardHeader>
+            <CardContent className="p-0">
+              {studentFiles.length === 0 ? (
+                <p className="p-3 text-xs text-muted-foreground">هنوز فایلی توسط این دانشجو آپلود نشده است</p>
+              ) : (
+                <div className="divide-y">
+                  {studentFiles.map((u) => (
+                    <div key={u.id} className="flex items-center gap-2 px-3 py-1.5 text-xs">
+                      <span className="min-w-0 flex-1 truncate" dir="ltr" title={u.name}>{u.name}</span>
+                      <span className="num text-muted-foreground">{fmtSize(u.size)}</span>
+                      <span className="num text-muted-foreground">{clock(u.ts_ms)}</span>
+                      <Button size="sm" variant="outline" onClick={() => exportOneFile.mutate(u.id)} title="رمزگشایی و دانلود این فایل">
+                        <Upload className="size-3.5 rotate-180" />
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              )}
             </CardContent>
           </Card>
 
