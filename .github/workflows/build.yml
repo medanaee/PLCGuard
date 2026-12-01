@@ -108,17 +108,28 @@ jobs:
           mkdir -p flat
           find release-assets -type f \( -name '*.msi' -o -name '*.exe' -o -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' -o -name '*.dmg' \) -exec cp -v {} flat/ \;
           ls -lh flat/
-      - name: Create or update release
+      - name: Update single latest release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="build-${GITHUB_SHA::7}"
+          TAG="latest"
+          # Remove any older non-latest releases so only a single release exists
+          for old in $(gh release list --repo "${{ github.repository }}" --limit 50 --json tagName -q '.[].tagName'); do
+            if [ "$old" != "$TAG" ]; then
+              gh release delete "$old" --yes --cleanup-tag --repo "${{ github.repository }}" || true
+            fi
+          done
           if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release upload "$TAG" flat/* --clobber --repo "${{ github.repository }}"
+            gh release edit "$TAG" \
+              --repo "${{ github.repository }}" \
+              --target "$GITHUB_SHA" \
+              --title "PLCGuard (latest)" \
+              --notes "Latest installers (updated at commit \`${GITHUB_SHA::7}\`)."
           else
             gh release create "$TAG" flat/* \
               --repo "${{ github.repository }}" \
               --target "$GITHUB_SHA" \
-              --title "PLCGuard ($TAG)" \
-              --notes "Installers for commit \`${GITHUB_SHA::7}\`."
+              --title "PLCGuard (latest)" \
+              --notes "Latest installers (updated at commit \`${GITHUB_SHA::7}\`)."
           fi
