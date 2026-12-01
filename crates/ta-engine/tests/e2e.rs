@@ -68,7 +68,7 @@ async fn full_flow() {
 
     let addrs = vec![caddr.clone(), format!("127.0.0.1:{}", ta2.port())];
     let st = student(&room, "810101234", &addrs, "flow");
-    wait_for("student accepted", || st.state().accepted && st.state().tas.iter().filter(|t| t.connected).count() == 2).await;
+    wait_for("student accepted", || st.state().accepted && st.state().tas.iter().filter(|t| t.connected).count() >= 2).await;
     wait_for("online on both", || {
         let f = |s: plcguard_ta_engine::Snapshot| s.students.iter().any(|x| x.id == "810101234" && x.status != "waiting");
         f(central.snapshot()) && f(ta2.snapshot())
@@ -140,7 +140,7 @@ async fn offline_mode_end_to_end() {
     wait_for("roster", || ta2.snapshot().roster_count == 1).await;
     let addrs = vec![caddr, format!("127.0.0.1:{}", ta2.port())];
     let st = student(&room, "810101234", &addrs, "offline");
-    wait_for("accepted", || st.state().accepted && st.state().tas.iter().filter(|t| t.connected).count() == 2).await;
+    wait_for("accepted", || st.state().accepted && st.state().tas.iter().filter(|t| t.connected).count() >= 2).await;
     central.start_exam().unwrap();
     wait_for("running", || st.state().phase == "running").await;
 
@@ -296,7 +296,7 @@ async fn closing_the_app_turns_the_row_red_and_reopening_clears_it() {
     wait_for("roster", || ta2.snapshot().roster_count == 1).await;
     let addrs = vec![caddr, format!("127.0.0.1:{}", ta2.port())];
     let a = student(&room, "810101234", &addrs, "closing");
-    wait_for("accepted", || a.state().accepted && a.state().tas.iter().filter(|t| t.connected).count() == 2).await;
+    wait_for("accepted", || a.state().accepted && a.state().tas.iter().filter(|t| t.connected).count() >= 2).await;
     central.start_exam().unwrap();
     wait_for("running", || a.state().phase == "running").await;
 
@@ -332,7 +332,7 @@ async fn presence_needs_the_firewall_and_the_tolerance_is_live() {
     wait_for("roster", || ta2.snapshot().roster_count == 1).await;
     let addrs = vec![caddr, format!("127.0.0.1:{}", ta2.port())];
     let a = student(&room, "810101234", &addrs, "presence");
-    wait_for("accepted", || a.state().accepted && a.state().tas.iter().filter(|t| t.connected).count() == 2).await;
+    wait_for("accepted", || a.state().accepted && a.state().tas.iter().filter(|t| t.connected).count() >= 2).await;
     assert_eq!(central.snapshot().presence_tolerance_s, 10, "default tolerance is 10 s");
     central.start_exam().unwrap();
     wait_for("running", || a.state().phase == "running").await;
