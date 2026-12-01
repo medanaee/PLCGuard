@@ -44,6 +44,8 @@ async fn two_tas(tag: &str) -> (Arc<TaEngine>, Arc<TaEngine>, String, String) {
     let noop: plcguard_ta_engine::Sink = Arc::new(|_| {});
     let central = Arc::new(TaEngine::open(TaConfig { data_dir: dir(&format!("c-{tag}")), listen_port: 0 }, noop.clone()).await.unwrap());
     let room = central.create_exam("exam", "", vec!["elearn.ut.ac.ir".into()], "").unwrap();
+    // Avoid Wi-Fi/netsh flakiness in unrelated e2e tests; `wifi_ap_bssid_must_match_central_ta` tests BSSID explicitly.
+    central.set_required_bssid(None).unwrap();
     let caddr = format!("127.0.0.1:{}", central.port());
     let ta2 = Arc::new(TaEngine::open(TaConfig { data_dir: dir(&format!("t-{tag}")), listen_port: 0 }, noop).await.unwrap());
     let (t2, r2, a2) = (ta2.clone(), room.clone(), caddr.clone());
@@ -486,4 +488,46 @@ async fn wifi_ap_bssid_must_match_central_ta() {
     let good = make("810101236", Some("aa-bb-cc-dd-ee-ff"));
     wait_for("matching AP accepted", || good.state().accepted && good.state().tas.iter().filter(|t| t.connected).count() >= 2).await;
     assert!(good.state().reject_reason.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pause_and_resume_exam_allows_closing_without_penalty() {
+    let (central, ta2, room, caddr) = two_tas("pause").await;
+    central.set_roster("810101234,Ali").unwrap();
+    wait_for("roster", || ta2.snapshot().roster_count == 1).await;
+    let addrs = vec![caddr, format!("127.0.0.1:{}", ta2.port())];
+    let a = student(&room, "810101234", &addrs, "pause");
+    wait_for("accepted", || a.state().accepted).await;
+
+    central.start_exam().unwrap();
+    wait_for("running", || a.state().phase == "running").await;
+    a.inject_firewall_state(true);
+    wait_for("online", || central.snapshot().students.iter().any(|x| x.id == "810101234" && x.status == "online")).await;
+
+    // Non-central TA cannot pause
+    assert!(ta2.pause_exam().is_err());
+
+    // Central TA pauses the exam
+    central.pause_exam().unwrap();
+    wait_for("paused everywhere", || {
+        a.state().phase == "paused"
+            && a.state().firewall == "off"
+            && ta2.snapshot().phase == "paused"
+            && central.snapshot().students.iter().any(|x| x.id == "810101234" && x.status == "paused")
+    })
+    .await;
+
+    // Student closes the app during pause -> no closing alert, no violation
+    a.stop().await;
+    sleep(Duration::from_millis(800)).await;
+    assert!(!central.snapshot().alerts.iter().any(|x| x.kind == "closing"));
+    assert!(central.snapshot().students.iter().any(|x| x.id == "810101234" && x.status == "paused" && x.violations == 0));
+
+    // Central TA resumes the exam; student reopens without penalty
+    central.resume_exam().unwrap();
+    wait_for("resumed on TA2", || ta2.snapshot().phase == "running").await;
+    let a2 = student(&room, "810101234", &addrs, "pause2");
+    wait_for("reconnected", || a2.state().accepted && a2.state().phase == "running").await;
+    a2.inject_firewall_state(true);
+    wait_for("online again", || central.snapshot().students.iter().any(|x| x.id == "810101234" && x.status == "online" && x.gaps_long == 0 && x.violations == 0)).await;
 }

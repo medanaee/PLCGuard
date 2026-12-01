@@ -2,7 +2,7 @@ import { create } from "zustand";
 
 export interface TaLink { addr: string; name: string; connected: boolean; error: string | null }
 export interface UiState {
-  phase: "waiting" | "pending" | "running" | "ended";
+  phase: "waiting" | "pending" | "running" | "paused" | "ended";
   exam_name: string;
   tas: TaLink[];
   accepted: boolean;

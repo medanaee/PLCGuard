@@ -165,10 +165,12 @@ async fn student_conn(inn: Arc<Inner>, s: TcpStream, cn: Nonce16, peer: SocketAd
                 rt.duplicate = true;
                 drop(m);
                 inn.alert(&sid, "duplicate", format!("دو دستگاه هم‌زمان با این شماره ({host})"), "danger");
-            } else {
+            } else if inn.phase() != Phase::Paused {
                 rt.restarts += 1;
                 drop(m);
                 inn.alert(&sid, "restart", "برنامه دانشجو دوباره اجرا شد".into(), "warn");
+            } else {
+                drop(m);
             }
             let mut m = inn.sessions.lock().unwrap_or_else(|e| e.into_inner());
             let rt = m.entry(sid.clone()).or_default();

@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useMutation } from "@tanstack/react-query";
 import { createColumnHelper, flexRender, getCoreRowModel, getSortedRowModel, useReactTable, type SortingState } from "@tanstack/react-table";
-import { AlertTriangle, Copy, Download, Eraser, Play, Square, Users } from "lucide-react";
+import { AlertTriangle, Copy, Download, Eraser, Pause, Play, Square, Users } from "lucide-react";
 import { Badge, Button, Card, CardContent, CardHeader, CardTitle, Input, Label, Textarea, cn } from "@plcguard/ui";
 import { Settings } from "./Settings";
 import { Defaults } from "./Defaults";
@@ -18,12 +18,13 @@ const STATUS: Record<string, { label: string; tone: "ok" | "warn" | "danger" | "
   absent: { label: "غایب", tone: "danger", rank: 3 },
   silent: { label: "سکوت", tone: "warn", rank: 4 },
   left: { label: "خارج شد", tone: "warn", rank: 5 },
+  paused: { label: "توقف موقت", tone: "info", rank: 6 },
   waiting: { label: "منتظر ورود", tone: "neutral", rank: 6 },
   online: { label: "آنلاین", tone: "ok", rank: 7 },
   finished: { label: "پایان", tone: "info", rank: 8 },
 };
 
-const phaseLabel = { pending: "قبل از شروع", running: "در حال برگزاری", ended: "پایان یافته", "": "" } as const;
+const phaseLabel = { pending: "قبل از شروع", running: "در حال برگزاری", paused: "توقف موقت", ended: "پایان یافته", "": "" } as const;
 const lines = (s: string) => s.split(/[\n,]+/).map((x) => x.trim()).filter(Boolean);
 const time = (ms: number) => new Date(ms).toLocaleTimeString("fa-IR", { hour12: false });
 
@@ -59,6 +60,8 @@ function useAlertSound(alerts: Alert[]) {
 
 function Header({ s }: { s: Snapshot }) {
   const start = useMutation({ mutationFn: () => invoke("start_exam") });
+  const pause = useMutation({ mutationFn: () => invoke("pause_exam") });
+  const resume = useMutation({ mutationFn: () => invoke("resume_exam") });
   const end = useMutation({ mutationFn: () => invoke("end_exam") });
   const clearAll = useMutation({ mutationFn: () => invoke("clear_overlay", { student: null }) });
   const online = s.students.filter((x) => x.status === "online").length;
@@ -72,7 +75,7 @@ function Header({ s }: { s: Snapshot }) {
           {s.is_central ? "TA مرکزی" : "TA"} · {s.ta_name} · <span className="num">:{s.listen_port}</span>
         </div>
       </div>
-      <Badge tone={s.phase === "running" ? "ok" : s.phase === "ended" ? "neutral" : "info"}>{phaseLabel[s.phase]}</Badge>
+      <Badge tone={s.phase === "running" ? "ok" : s.phase === "paused" ? "warn" : s.phase === "ended" ? "neutral" : "info"}>{phaseLabel[s.phase]}</Badge>
       <button
         className="num flex items-center gap-1.5 rounded-md border bg-muted px-2.5 py-1 text-sm font-semibold tracking-widest"
         title="کپی کد اتاق"
@@ -100,6 +103,16 @@ function Header({ s }: { s: Snapshot }) {
           </Button>
         )}
         {s.is_central && s.phase === "running" && (
+          <Button variant="outline" size="sm" onClick={() => confirm("آزمون موقتاً متوقف شود؟ فایروال دانشجوها غیرفعال می‌شود و بدون تخلف یا غیبت می‌توانند برنامه را ببندند.") && pause.mutate()}>
+            <Pause className="size-3.5" /> توقف موقت
+          </Button>
+        )}
+        {s.is_central && s.phase === "paused" && (
+          <Button size="sm" onClick={() => confirm("آزمون از سر گرفته شود؟") && resume.mutate()}>
+            <Play className="size-3.5" /> از سرگیری آزمون
+          </Button>
+        )}
+        {s.is_central && (s.phase === "running" || s.phase === "paused") && (
           <Button variant="danger" size="sm" onClick={() => confirm("پایان آزمون برای همه؟") && end.mutate()}>
             <Square className="size-3.5" /> پایان آزمون
           </Button>

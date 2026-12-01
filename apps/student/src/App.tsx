@@ -13,6 +13,7 @@ const phaseLabel: Record<UiState["phase"], string> = {
   waiting: "در انتظار اتصال به TA",
   pending: "منتظر شروع آزمون",
   running: "آزمون در حال برگزاری",
+  paused: "آزمون موقتاً متوقف شده",
   ended: "آزمون پایان یافته",
 };
 
@@ -341,7 +342,7 @@ function Status({ s }: { s: UiState }) {
       <Card>
         <CardHeader>
           <CardTitle>{s.exam_name || "آزمون"}</CardTitle>
-          <Badge tone={s.finished ? "neutral" : s.phase === "running" ? "ok" : "info"}>{phaseLabel[s.phase]}</Badge>
+          <Badge tone={s.finished ? "neutral" : s.phase === "running" ? "ok" : s.phase === "paused" ? "warn" : "info"}>{phaseLabel[s.phase]}</Badge>
         </CardHeader>
         <CardContent className="space-y-2">
           <div className="flex items-center gap-2">
@@ -350,7 +351,12 @@ function Status({ s }: { s: UiState }) {
             {s.offline_secs > 0 && !s.offline_active && <span className="num mr-auto text-xs text-warn">{s.offline_secs}s</span>}
           </div>
           {s.reject_reason && <p className="rounded bg-danger/10 p-2 text-danger">{s.reject_reason}</p>}
-          {s.accepted && !s.finished && <p className="text-xs text-muted-foreground">شماره شما تأیید شد؛ برنامه را تا پایان آزمون باز نگه دارید.</p>}
+          {s.phase === "paused" && (
+            <p className="rounded bg-warn/10 p-2 text-xs text-warn">
+              آزمون موقتاً توسط TA متوقف شده است. فایروال غیرفعال شد و در صورت نیاز می‌توانید برنامه را ببندید؛ هیچ تخلف یا غیبتی ثبت نمی‌شود. با از سرگیری آزمون دوباره متصل شوید.
+            </p>
+          )}
+          {s.accepted && !s.finished && s.phase !== "paused" && <p className="text-xs text-muted-foreground">شماره شما تأیید شد؛ برنامه را تا پایان آزمون باز نگه دارید.</p>}
           {s.finished && <p className="rounded bg-ok/10 p-2 text-ok">آزمون پایان یافت. گزارش ارسال شد و می‌توانید برنامه را ببندید.</p>}
         </CardContent>
       </Card>
@@ -361,8 +367,8 @@ function Status({ s }: { s: UiState }) {
         </p>
       )}
 
-      {!s.finished && !s.offline_active && !s.offline_log_path && <FirewallCard s={s} />}
-      {!s.finished && <OfflineCard s={s} />}
+      {!s.finished && s.phase !== "paused" && !s.offline_active && !s.offline_log_path && <FirewallCard s={s} />}
+      {!s.finished && s.phase !== "paused" && <OfflineCard s={s} />}
 
       <Card>
         <CardHeader>

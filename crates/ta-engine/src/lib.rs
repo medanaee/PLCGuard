@@ -182,6 +182,9 @@ pub(crate) struct StateRec {
     pub phase: Phase,
     pub start_ms: Option<i64>,
     pub end_ms: Option<i64>,
+    pub paused_ms: i64,
+    pub pause_start_ms: Option<i64>,
+    pub resumed_ms: i64,
     pub auth: Option<Authored>,
 }
 
@@ -366,6 +369,9 @@ impl Inner {
                 }
             }
             "app_closing" => {
+                if self.phase() != Phase::Running {
+                    return;
+                }
                 rt.app_closing = true;
                 rt.firewall = None; // closing the app removes the firewall: presence ends here
                 drop(s);
@@ -416,14 +422,17 @@ impl Inner {
         let now = now_ms();
         let (_, warn, grace) = self.spec_params();
         let running = self.phase() == Phase::Running;
-        let start = self.state.lock().unwrap_or_else(|e| e.into_inner()).start_ms.unwrap_or(0);
+        let (start, resumed) = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            (st.start_ms.unwrap_or(0), st.resumed_ms)
+        };
         let mut gap = None;
         let mut closed_chunk = None;
         {
             let mut s = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             let rt = s.entry(student.to_string()).or_default();
             if running && rt.last_seen_ms > start && !rt.app_closing && !rt.offline_granted {
-                let g = now - rt.last_seen_ms;
+                let g = now - rt.last_seen_ms.max(resumed);
                 if g > warn as i64 * 1000 {
                     gap = Some(g);
                     // the stretch of presence before the silence ends where we last heard from them
@@ -523,20 +532,47 @@ impl Inner {
                     false
                 }
             }
-            TaPayload::State { version, phase, start_ms, end_ms } => {
+            TaPayload::State { version, phase, start_ms, end_ms, paused_ms, pause_start_ms } => {
                 let mut cur = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 if version > cur.version {
                     self.store.lock().unwrap_or_else(|e| e.into_inner()).kv_set("state", &serde_json::to_string(a).unwrap());
+                    let prev_phase = cur.phase.clone();
                     let starting = phase == Phase::Running;
-                    *cur = StateRec { version, phase, start_ms, end_ms, auth: Some(a.clone()) };
+                    let pausing = phase == Phase::Paused;
+                    let resumed_ms = if starting && prev_phase == Phase::Paused { now_ms() } else { cur.resumed_ms };
+                    *cur = StateRec { version, phase, start_ms, end_ms, paused_ms, pause_start_ms, resumed_ms, auth: Some(a.clone()) };
                     drop(cur);
-                    if let (true, Some(t0)) = (starting, start_ms) {
-                        // students who are already connected count as present from the very start
+                    if pausing {
+                        // Close active presence chunks up to now and clear any transient closing/silence flags.
+                        let mut chunks = vec![];
+                        {
+                            let now = now_ms();
+                            let mut s = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+                            for (id, rt) in s.iter_mut() {
+                                if rt.chunk_start_ms > 0 {
+                                    chunks.push((id.clone(), rt.chunk_start_ms, rt.last_seen_ms.max(rt.chunk_start_ms).min(now)));
+                                    rt.chunk_start_ms = 0;
+                                }
+                                rt.app_closing = false;
+                                rt.silence_alerted = false;
+                                rt.firewall = Some(false);
+                            }
+                        }
+                        for (id, s, e) in chunks {
+                            self.synced_event(&id, "presence", serde_json::json!({ "s": s, "e": e }));
+                        }
+                    } else if let (true, Some(t0)) = (starting, start_ms) {
+                        // students who are already connected count as present from the very start / resume
                         let (_, warn, _) = self.spec_params();
                         let now = now_ms();
+                        let chunk_t0 = if prev_phase == Phase::Paused { now } else { t0 };
                         for rt in self.sessions.lock().unwrap_or_else(|e| e.into_inner()).values_mut() {
+                            if prev_phase == Phase::Paused {
+                                rt.app_closing = false;
+                                rt.silence_alerted = false;
+                            }
                             if rt.last_seen_ms > 0 && now - rt.last_seen_ms <= warn as i64 * 1000 && rt.chunk_start_ms == 0 && fw_ok(rt) {
-                                rt.chunk_start_ms = t0;
+                                rt.chunk_start_ms = chunk_t0;
                                 rt.last_emit_ms = now;
                             }
                         }
@@ -592,8 +628,9 @@ impl Inner {
             .unwrap_or_default();
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let phase = st.phase.clone();
-        let (start_ms, end_ms) = (st.start_ms, st.end_ms);
+        let (start_ms, end_ms, paused_ms, pause_start_ms, resumed_ms) = (st.start_ms, st.end_ms, st.paused_ms, st.pause_start_ms, st.resumed_ms);
         drop(st);
+        let total_paused_ms = paused_ms + if phase == Phase::Paused { pause_start_ms.map_or(0, |p| (now - p).max(0)) } else { 0 };
         let roster = self.roster.lock().unwrap_or_else(|e| e.into_inner()).1.clone();
         let sess = self.sessions.lock().unwrap_or_else(|e| e.into_inner()).clone();
 
@@ -608,14 +645,16 @@ impl Inner {
             .into_iter()
             .map(|id| {
                 let rt = sess.get(&id).cloned().unwrap_or_default();
-                let age = now - rt.last_seen_ms;
+                let age = now - rt.last_seen_ms.max(resumed_ms);
                 let seen = rt.last_seen_ms > 0;
                 let status = if rt.finished {
                     "finished"
                 } else if !seen {
-                    if phase == Phase::Ended { "absent" } else { "waiting" }
+                    if phase == Phase::Ended { "absent" } else if phase == Phase::Paused { "paused" } else { "waiting" }
                 } else if phase == Phase::Pending {
-                    if age <= warn as i64 * 1000 { "online" } else { "waiting" }
+                    if now - rt.last_seen_ms <= warn as i64 * 1000 { "online" } else { "waiting" }
+                } else if phase == Phase::Paused {
+                    "paused"
                 } else if rt.offline_granted && age > warn as i64 * 1000 {
                     "offline"
                 } else if rt.app_closing && age > 5_000 {
@@ -637,7 +676,7 @@ impl Inner {
                     in_roster: names.contains_key(&id),
                     firewall: match rt.firewall { Some(true) => "on", Some(false) => "off", None => "unknown" }.into(),
                     selftest: match rt.selftest { Some(true) => "ok", Some(false) => "failed", None => "unknown" }.into(),
-                    present_pct: present_pct(&rt, start_ms, end_ms, now, tol_ms),
+                    present_pct: present_pct(&rt, start_ms, end_ms, now, tol_ms, total_paused_ms),
                     offline: rt.offline_granted,
                     offline_requested: rt.offline_requested,
                     has_offline_log: rt.offline_log,
@@ -666,6 +705,7 @@ impl Inner {
             phase: match phase {
                 Phase::Pending => "pending",
                 Phase::Running => "running",
+                Phase::Paused => "paused",
                 Phase::Ended => "ended",
             }
             .into(),
@@ -693,11 +733,12 @@ impl Inner {
             return;
         }
         let now = now_ms();
+        let resumed = self.state.lock().unwrap_or_else(|e| e.into_inner()).resumed_ms;
         let mut fire = vec![];
         {
             let mut s = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             for (id, rt) in s.iter_mut() {
-                if rt.last_seen_ms > 0 && !rt.finished && !rt.app_closing && !rt.offline_granted && !rt.silence_alerted && now - rt.last_seen_ms > grace as i64 * 1000 {
+                if rt.last_seen_ms > 0 && !rt.finished && !rt.app_closing && !rt.offline_granted && !rt.silence_alerted && now - rt.last_seen_ms.max(resumed) > grace as i64 * 1000 {
                     rt.silence_alerted = true;
                     fire.push(id.clone());
                 }
@@ -748,7 +789,7 @@ impl TaEngine {
             exam: Mutex::new(None),
             spec: Mutex::new(None),
             roster: Mutex::new((0, vec![], None)),
-            state: Mutex::new(StateRec { version: 0, phase: Phase::Pending, start_ms: None, end_ms: None, auth: None }),
+            state: Mutex::new(StateRec { version: 0, phase: Phase::Pending, start_ms: None, end_ms: None, paused_ms: 0, pause_start_ms: None, resumed_ms: 0, auth: None }),
             sessions: Mutex::new(HashMap::new()),
             alerts: Mutex::new(VecDeque::new()),
             alert_id: AtomicU64::new(0),
@@ -893,17 +934,55 @@ impl TaEngine {
         if self.inn.roster.lock().unwrap_or_else(|e| e.into_inner()).1.is_empty() {
             return Err("ابتدا لیست دانشجوها را وارد کنید".into());
         }
-        self.publish(&ex, TaPayload::State { version, phase: Phase::Running, start_ms: Some(now_ms()), end_ms: None });
+        self.publish(&ex, TaPayload::State { version, phase: Phase::Running, start_ms: Some(now_ms()), end_ms: None, paused_ms: 0, pause_start_ms: None });
+        Ok(())
+    }
+
+    /// Central only: temporarily pauses a running exam (students' firewalls turn off and they may close the app without penalty).
+    pub fn pause_exam(&self) -> R<()> {
+        let ex = self.central()?;
+        let (version, phase, start_ms, paused_ms) = {
+            let s = self.inn.state.lock().unwrap_or_else(|e| e.into_inner());
+            (s.version + 1, s.phase.clone(), s.start_ms, s.paused_ms)
+        };
+        if phase != Phase::Running {
+            return Err("آزمون در حال برگزاری نیست".into());
+        }
+        self.publish(
+            &ex,
+            TaPayload::State { version, phase: Phase::Paused, start_ms, end_ms: None, paused_ms, pause_start_ms: Some(now_ms()) },
+        );
+        Ok(())
+    }
+
+    /// Central only: resumes a paused exam.
+    pub fn resume_exam(&self) -> R<()> {
+        let ex = self.central()?;
+        let (version, phase, start_ms, paused_ms, pause_start_ms) = {
+            let s = self.inn.state.lock().unwrap_or_else(|e| e.into_inner());
+            (s.version + 1, s.phase.clone(), s.start_ms, s.paused_ms, s.pause_start_ms)
+        };
+        if phase != Phase::Paused {
+            return Err("آزمون در حالت توقف موقت نیست".into());
+        }
+        let now = now_ms();
+        let added = pause_start_ms.map_or(0, |p| (now - p).max(0));
+        self.publish(
+            &ex,
+            TaPayload::State { version, phase: Phase::Running, start_ms, end_ms: None, paused_ms: paused_ms + added, pause_start_ms: None },
+        );
         Ok(())
     }
 
     pub fn end_exam(&self) -> R<()> {
         let ex = self.central()?;
-        let (version, start) = {
+        let (version, phase, start, paused_ms, pause_start_ms) = {
             let s = self.inn.state.lock().unwrap_or_else(|e| e.into_inner());
-            (s.version + 1, s.start_ms)
+            (s.version + 1, s.phase.clone(), s.start_ms, s.paused_ms, s.pause_start_ms)
         };
-        self.publish(&ex, TaPayload::State { version, phase: Phase::Ended, start_ms: start, end_ms: Some(now_ms()) });
+        let now = now_ms();
+        let total_paused = paused_ms + if phase == Phase::Paused { pause_start_ms.map_or(0, |p| (now - p).max(0)) } else { 0 };
+        self.publish(&ex, TaPayload::State { version, phase: Phase::Ended, start_ms: start, end_ms: Some(now), paused_ms: total_paused, pause_start_ms: None });
         Ok(())
     }
 
@@ -946,7 +1025,7 @@ impl TaEngine {
         *i.exam.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *i.spec.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *i.roster.lock().unwrap_or_else(|e| e.into_inner()) = (0, vec![], None);
-        *i.state.lock().unwrap_or_else(|e| e.into_inner()) = StateRec { version: 0, phase: Phase::Pending, start_ms: None, end_ms: None, auth: None };
+        *i.state.lock().unwrap_or_else(|e| e.into_inner()) = StateRec { version: 0, phase: Phase::Pending, start_ms: None, end_ms: None, paused_ms: 0, pause_start_ms: None, resumed_ms: 0, auth: None };
         i.sessions.lock().unwrap_or_else(|e| e.into_inner()).clear();
         i.alerts.lock().unwrap_or_else(|e| e.into_inner()).clear();
         i.peers.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -990,12 +1069,13 @@ impl TaEngine {
 
 
 
-/// Share of the exam (so far) the student was present, in percent.
-fn present_pct(rt: &StudentRt, start: Option<i64>, end: Option<i64>, now: i64, tol_ms: i64) -> u32 {
+/// Share of the exam (so far) the student was present, in percent (excluding paused time).
+fn present_pct(rt: &StudentRt, start: Option<i64>, end: Option<i64>, now: i64, tol_ms: i64, paused_ms: i64) -> u32 {
     let Some(from) = start else { return 0 };
     let to = end.unwrap_or(now);
-    if to <= from {
-        return 0;
+    let active_ms = (to - from - paused_ms).max(0);
+    if active_ms <= 0 {
+        return 100;
     }
     let mut raw = rt.presence_iv.clone();
     if rt.chunk_start_ms > 0 {
@@ -1018,7 +1098,7 @@ fn present_pct(rt: &StudentRt, start: Option<i64>, end: Option<i64>, now: i64, t
             cur_end = e;
         }
     }
-    ((sum * 100) / (to - from)).clamp(0, 100) as u32
+    ((sum * 100) / active_ms).clamp(0, 100) as u32
 }
 
 /// During the exam a student counts as present only while the firewall confines the machine

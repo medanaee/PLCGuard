@@ -91,6 +91,16 @@ fn start_exam(st: State<'_, App>) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn pause_exam(st: State<'_, App>) -> Result<(), String> {
+    st.eng.pause_exam()
+}
+
+#[tauri::command]
+fn resume_exam(st: State<'_, App>) -> Result<(), String> {
+    st.eng.resume_exam()
+}
+
+#[tauri::command]
 fn end_exam(st: State<'_, App>) -> Result<(), String> {
     st.eng.end_exam()
 }
@@ -147,7 +157,7 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            get_snapshot, default_allowlist, save_default_allowlist, student_detail, grant_offline, save_offline_log, create_exam, join_exam, decide_join, update_spec, refresh_required_bssid, set_roster, start_exam, end_exam, clear_overlay, add_peer, reset_exam, save_export
+            get_snapshot, default_allowlist, save_default_allowlist, student_detail, grant_offline, save_offline_log, create_exam, join_exam, decide_join, update_spec, refresh_required_bssid, set_roster, start_exam, pause_exam, resume_exam, end_exam, clear_overlay, add_peer, reset_exam, save_export
         ])
         .run(tauri::generate_context!())
         .expect("error while running PLCGuard TA");

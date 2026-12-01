@@ -107,6 +107,8 @@ struct Shared {
     stopping: AtomicBool,
     fw: Mutex<Option<fw::Firewall>>,
     fw_wanted: AtomicBool,
+    fw_before_pause: AtomicBool,
+    fw_auto_reenable: AtomicBool,
     fw_rules: Mutex<fw::Rules>,
     fw_since: Mutex<Option<Instant>>,
     spec_notify: tokio::sync::Notify,
@@ -172,16 +174,39 @@ impl Shared {
                 }
             }
             TaPayload::State { phase, .. } => {
-                *self.phase.lock().unwrap_or_else(|e| e.into_inner()) = phase.clone();
+                let prev_phase = {
+                    let mut p = self.phase.lock().unwrap_or_else(|e| e.into_inner());
+                    std::mem::replace(&mut *p, phase.clone())
+                };
                 let name = match phase {
                     Phase::Pending => "pending",
                     Phase::Running => "running",
+                    Phase::Paused => "paused",
                     Phase::Ended => "ended",
                 };
                 self.update_ui(|u| u.phase = name.into());
+                if phase == Phase::Paused {
+                    // Temporarily disable the firewall while paused; remember if it was on so resume restores it.
+                    let was_on = self.fw_wanted.swap(false, Ordering::SeqCst);
+                    if was_on {
+                        self.fw_before_pause.store(true, Ordering::SeqCst);
+                    }
+                    *self.fw.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    self.update_ui(|u| {
+                        u.firewall = "off".into();
+                        u.selftest = String::new();
+                        u.selftest_detail = None;
+                    });
+                }
+                if phase == Phase::Running && prev_phase == Phase::Paused && self.fw_before_pause.swap(false, Ordering::SeqCst) {
+                    self.fw_auto_reenable.store(true, Ordering::SeqCst);
+                    self.spec_notify.notify_one();
+                }
                 if phase == Phase::Ended {
                     // the exam is over: free the network again
                     self.fw_wanted.store(false, Ordering::SeqCst);
+                    self.fw_before_pause.store(false, Ordering::SeqCst);
+                    self.fw_auto_reenable.store(false, Ordering::SeqCst);
                     *self.fw.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     self.update_ui(|u| u.firewall = "off".into());
                 }
@@ -266,6 +291,8 @@ impl StudentEngine {
             stopping: AtomicBool::new(false),
             fw: Mutex::new(None),
             fw_wanted: AtomicBool::new(false),
+            fw_before_pause: AtomicBool::new(false),
+            fw_auto_reenable: AtomicBool::new(false),
             fw_rules: Mutex::new(fw::Rules::default()),
             fw_since: Mutex::new(None),
             spec_notify: tokio::sync::Notify::new(),
@@ -380,8 +407,11 @@ impl StudentEngine {
         self.sh.stopping.store(true, Ordering::SeqCst);
         self.sh.fw_wanted.store(false, Ordering::SeqCst);
         *self.sh.fw.lock().unwrap_or_else(|e| e.into_inner()) = None; // dropping removes the filters
-        self.sh.send(StudentMsg::AppClosing, true);
-        sleep(Duration::from_millis(400)).await;
+        let paused = *self.sh.phase.lock().unwrap_or_else(|e| e.into_inner()) == Phase::Paused;
+        if !paused {
+            self.sh.send(StudentMsg::AppClosing, true);
+            sleep(Duration::from_millis(400)).await;
+        }
         for h in self.tasks.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
             h.abort();
         }

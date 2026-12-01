@@ -50,7 +50,7 @@ impl TaEngine {
             version: 1,
         };
         self.publish(&ex, TaPayload::Spec(spec));
-        self.publish(&ex, TaPayload::State { version: 1, phase: Phase::Pending, start_ms: None, end_ms: None });
+        self.publish(&ex, TaPayload::State { version: 1, phase: Phase::Pending, start_ms: None, end_ms: None, paused_ms: 0, pause_start_ms: None });
         let room = ex.room.clone();
         self.inn.activate(ex);
         Ok(room)
@@ -169,9 +169,10 @@ impl TaEngine {
     pub fn student_detail(&self, student: &str) -> StudentDetail {
         let evs = self.inn.store.lock().unwrap_or_else(|e| e.into_inner()).student_events(student);
         let now = now_ms();
-        let (start_ms, end_ms) = {
+        let (start_ms, end_ms, total_paused_ms) = {
             let s = self.inn.state.lock().unwrap_or_else(|e| e.into_inner());
-            (s.start_ms, s.end_ms)
+            let tp = s.paused_ms + if s.phase == Phase::Paused { s.pause_start_ms.map_or(0, |p| (now - p).max(0)) } else { 0 };
+            (s.start_ms, s.end_ms, tp)
         };
         let tol_ms = self.inn.presence_tol_ms();
         let from = start_ms.unwrap_or(now);
@@ -206,7 +207,7 @@ impl TaEngine {
             }
         }
         let present_ms: i64 = present.iter().map(|(s, e)| e - s).sum();
-        let total_ms = (to - from).max(1);
+        let total_ms = (to - from - total_paused_ms).max(1);
 
         let events = evs
             .iter()
@@ -242,7 +243,7 @@ impl TaEngine {
             to_ms: to,
             running: end_ms.is_none() && start_ms.is_some(),
             present,
-            present_pct: (present_ms as f64 / total_ms as f64 * 100.0).round(),
+            present_pct: (present_ms as f64 / total_ms as f64 * 100.0).round().min(100.0),
             tolerance_s: (tol_ms / 1000) as u32,
             events,
             selftest: match selftest { Some(true) => "ok", Some(false) => "failed", None => "unknown" }.into(),

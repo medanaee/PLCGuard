@@ -53,52 +53,55 @@ async fn build_rules(sh: &Arc<Shared>) -> Result<Rules, String> {
     Ok(Rules { allow: nets, dns })
 }
 
-impl StudentEngine {
-    /// Needs administrator / root. Everything is blocked except the TAs and the allowed sites.
-    pub async fn enable_firewall(&self) -> Result<(), String> {
-        let sh = self.sh.clone();
-        if !fw::is_admin() {
-            let e = "برنامه باید با دسترسی مدیر (Administrator/root) اجرا شود".to_string();
+async fn enable_fw_inner(sh: &Arc<Shared>) -> Result<(), String> {
+    if !fw::is_admin() {
+        let e = "برنامه باید با دسترسی مدیر (Administrator/root) اجرا شود".to_string();
+        sh.update_ui(|u| {
+            u.firewall = "error".into();
+            u.firewall_error = Some(e.clone());
+        });
+        return Err(e);
+    }
+    if sh.fw_wanted.load(Ordering::SeqCst) && sh.fw.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        return Ok(());
+    }
+    let rules = build_rules(sh).await.inspect_err(|e| {
+        let e = e.clone();
+        sh.update_ui(|u| {
+            u.firewall = "error".into();
+            u.firewall_error = Some(e);
+        })
+    })?;
+    let r2 = rules.clone();
+    let res = tokio::task::spawn_blocking(move || fw::Firewall::enable(&r2)).await.map_err(|e| e.to_string())?;
+    match res {
+        Ok(f) => {
+            *sh.fw.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
+            *sh.fw_rules.lock().unwrap_or_else(|e| e.into_inner()) = rules;
+            *sh.fw_since.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+            sh.fw_wanted.store(true, Ordering::SeqCst);
+            sh.update_ui(|u| {
+                u.firewall = "on".into();
+                u.firewall_error = None;
+            });
+            sh.send(StudentMsg::Firewall { active: true, detail: "فایروال فعال شد".into() }, true);
+            tokio::spawn(selftest(sh.clone()));
+            Ok(())
+        }
+        Err(e) => {
             sh.update_ui(|u| {
                 u.firewall = "error".into();
                 u.firewall_error = Some(e.clone());
             });
-            return Err(e);
+            Err(e)
         }
-        if sh.fw_wanted.load(Ordering::SeqCst) && sh.fw.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
-            return Ok(());
-        }
-        let rules = build_rules(&sh).await.inspect_err(|e| {
-            let e = e.clone();
-            sh.update_ui(|u| {
-                u.firewall = "error".into();
-                u.firewall_error = Some(e);
-            })
-        })?;
-        let r2 = rules.clone();
-        let res = tokio::task::spawn_blocking(move || fw::Firewall::enable(&r2)).await.map_err(|e| e.to_string())?;
-        match res {
-            Ok(f) => {
-                *sh.fw.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
-                *sh.fw_rules.lock().unwrap_or_else(|e| e.into_inner()) = rules;
-                *sh.fw_since.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
-                sh.fw_wanted.store(true, Ordering::SeqCst);
-                sh.update_ui(|u| {
-                    u.firewall = "on".into();
-                    u.firewall_error = None;
-                });
-                sh.send(StudentMsg::Firewall { active: true, detail: "فایروال فعال شد".into() }, true);
-                tokio::spawn(selftest(sh.clone()));
-                Ok(())
-            }
-            Err(e) => {
-                sh.update_ui(|u| {
-                    u.firewall = "error".into();
-                    u.firewall_error = Some(e.clone());
-                });
-                Err(e)
-            }
-        }
+    }
+}
+
+impl StudentEngine {
+    /// Needs administrator / root. Everything is blocked except the TAs and the allowed sites.
+    pub async fn enable_firewall(&self) -> Result<(), String> {
+        enable_fw_inner(&self.sh).await
     }
 
     // ---------------------------------------------------------------- offline mode
@@ -213,6 +216,13 @@ pub async fn fw_loop(sh: Arc<Shared>) {
         tokio::select! {
             _ = sleep(Duration::from_secs(15)) => {}
             _ = sh.spec_notify.notified() => {}
+        }
+        if sh.fw_auto_reenable.swap(false, Ordering::SeqCst)
+            && *sh.phase.lock().unwrap_or_else(|e| e.into_inner()) == Phase::Running
+            && !sh.offline_active.load(Ordering::SeqCst)
+        {
+            let _ = enable_fw_inner(&sh).await;
+            continue;
         }
         if !sh.fw_wanted.load(Ordering::SeqCst) {
             reported_off = false;

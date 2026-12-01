@@ -9,7 +9,7 @@ export interface StudentRow {
 export interface Alert { id: number; ts_ms: number; student_id: string; kind: string; text: string; level: "danger" | "warn" | "info"; domain: string }
 export interface Snapshot {
   configured: boolean; is_central: boolean; ta_id: string; ta_name: string; room_code: string; exam_name: string;
-  phase: "pending" | "running" | "ended" | ""; start_ms: number | null; end_ms: number | null; listen_port: number;
+  phase: "pending" | "running" | "paused" | "ended" | ""; start_ms: number | null; end_ms: number | null; listen_port: number;
   allowlist: string[]; grace_s: number; presence_tolerance_s: number; silence_warn_s: number; heartbeat_s: number;
   required_bssid: string | null;
   roster_count: number; students: StudentRow[]; alerts: Alert[];

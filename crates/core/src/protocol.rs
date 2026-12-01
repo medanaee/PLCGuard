@@ -206,6 +206,7 @@ pub struct RosterEntry {
 pub enum Phase {
     Pending,
     Running,
+    Paused,
     Ended,
 }
 
@@ -214,7 +215,16 @@ pub enum Phase {
 pub enum TaPayload {
     Spec(ExamSpec),
     Roster { version: u64, students: Vec<RosterEntry> },
-    State { version: u64, phase: Phase, start_ms: Option<i64>, end_ms: Option<i64> },
+    State {
+        version: u64,
+        phase: Phase,
+        start_ms: Option<i64>,
+        end_ms: Option<i64>,
+        #[serde(default)]
+        paused_ms: i64,
+        #[serde(default)]
+        pause_start_ms: Option<i64>,
+    },
     /// Remote close of the red overlay. `student_id = None` clears everyone.
     ClearOverlay { cmd_id: String, student_id: Option<String>, ts_ms: i64 },
     /// A TA lets one student run in offline mode (or withdraws it).
