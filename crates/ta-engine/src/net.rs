@@ -282,7 +282,7 @@ async fn student_conn(inn: Arc<Inner>, s: TcpStream, cn: Nonce16, peer: SocketAd
             recv_ms: now_ms(),
             via: ex.ta_id.clone(),
             kind: "hello".into(),
-            data: serde_json::json!({ "host": host, "os": os, "ip": peer.ip().to_string() }),
+            data: serde_json::json!({ "host": host, "os": os, "ip": peer.ip().to_string(), "hwid": student_hwid }),
         },
         true,
     );

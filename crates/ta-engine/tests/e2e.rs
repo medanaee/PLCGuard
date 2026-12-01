@@ -578,12 +578,13 @@ async fn hwid_locks_student_to_laptop_for_exam_only() {
     sleep(Duration::from_millis(500)).await;
 
     let a2 = make("810101234", "laptop-B", "2");
-    wait_for("a2 accepted before start after a1 left", || a2.state().accepted).await;
+    wait_for("a2 accepted before start after a1 left", || a2.state().accepted && a2.state().tas.len() >= 2).await;
 
     // 2. Exam starts -> 810101234 is now locked to laptop-B (the latest laptop before start).
     central.start_exam().unwrap();
     wait_for("running", || a2.state().phase == "running" && ta2.snapshot().phase == "running").await;
     a2.stop().await;
+    sleep(Duration::from_millis(300)).await;
 
     // 3. Re-login from same laptop-B succeeds
     let a3 = make("810101234", "laptop-B", "3");

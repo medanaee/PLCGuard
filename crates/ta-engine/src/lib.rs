@@ -414,6 +414,9 @@ impl Inner {
             // a new session of the app: whatever its firewall did before says nothing about now
             // (ignore duplicate hello events from the same session connecting to a second TA)
             "hello" => {
+                if let Some(hw) = r.data.get("hwid").and_then(|v| v.as_str()).filter(|h| !h.is_empty()) {
+                    rt.hwid = hw.to_string();
+                }
                 if rt.last_hello_session != r.session {
                     rt.last_hello_session = r.session.clone();
                     rt.firewall = None;
