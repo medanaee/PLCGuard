@@ -142,7 +142,7 @@ export function StudentPage({ id, onBack }: { id: string; onBack: () => void }) 
       <div key={i} className="flex items-start gap-2 px-3 py-1.5">
         <span className="num w-16 shrink-0 pt-0.5 text-xs text-muted-foreground">{clock(e.ts_ms)}</span>
         <Badge tone={k.tone}>{k.label}</Badge>
-        <div className="num min-w-0 flex-1 truncate text-xs" title={e.detail}>
+        <div className="tabular-nums min-w-0 flex-1 truncate text-xs" dir="auto" title={e.detail}>
           {e.detail || (e.ms ? dur(e.ms) : "")}
         </div>
       </div>
@@ -178,7 +178,7 @@ export function StudentPage({ id, onBack }: { id: string; onBack: () => void }) 
             ].map(([l, v, c]) => (
               <Card key={l}>
                 <CardContent className="py-3 text-center">
-                  <div className={cn("num text-2xl font-bold", c)}>{v}</div>
+                  <div className={cn("tabular-nums text-2xl font-bold", c)} dir="rtl">{v}</div>
                   <div className="text-xs text-muted-foreground">{l}</div>
                 </CardContent>
               </Card>

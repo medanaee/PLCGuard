@@ -90,6 +90,39 @@ pub fn start_mdns(inn: &Arc<Inner>, ex: &Exam) {
     *inn.mdns.lock().unwrap_or_else(|e| e.into_inner()) = Some(d);
 }
 
+/// Periodic UDP broadcast beacon on `DISCOVERY_UDP_PORT` (global + per-subnet directed broadcast)
+/// so students find the TA even on networks where mDNS multicast (224.0.0.251:5353) is filtered.
+pub fn start_udp_beacon(inn: &Arc<Inner>, ex: &Exam) {
+    let inn = inn.clone();
+    let ep = inn.epoch.load(Ordering::Relaxed);
+    let rc = normalise_room_code(&ex.room).to_lowercase();
+    let ta_id = ex.ta_id.clone();
+    let rt = inn.rt.clone();
+    rt.spawn(async move {
+        let Ok(sock) = tokio::net::UdpSocket::bind("0.0.0.0:0").await else { return };
+        let _ = sock.set_broadcast(true);
+        let mut tick = tokio::time::interval(Duration::from_millis(1500));
+        while inn.epoch.load(Ordering::Relaxed) == ep {
+            tick.tick().await;
+            let port = inn.port.load(Ordering::Relaxed);
+            if port == 0 {
+                continue;
+            }
+            let payload = format!("PLCGUARD|{rc}|{port}|{ta_id}");
+            let bytes = payload.as_bytes();
+            let _ = sock.send_to(bytes, ("255.255.255.255", DISCOVERY_UDP_PORT)).await;
+            let mut sent = std::collections::HashSet::new();
+            for (_, ip, prefix) in plcguard_student_engine::netwatch::local_ipv4_networks() {
+                if let Some(bcast) = plcguard_student_engine::netwatch::directed_broadcast(ip, prefix) {
+                    if sent.insert(bcast) {
+                        let _ = sock.send_to(bytes, (bcast, DISCOVERY_UDP_PORT)).await;
+                    }
+                }
+            }
+        }
+    });
+}
+
 // ------------------------------------------------------------ student side
 
 async fn student_conn(inn: Arc<Inner>, s: TcpStream, cn: Nonce16, peer: SocketAddr) -> Result<(), E> {

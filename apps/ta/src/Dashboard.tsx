@@ -68,68 +68,94 @@ function Header({ s }: { s: Snapshot }) {
   const notifyAll = useMutation({
     mutationFn: (text: string) => invoke("signal_student", { student: "*", notify: text, blueBorder: null, sound: null }),
   });
+  const [copiedAddr, setCopiedAddr] = useState<string | null>(null);
   const online = s.students.filter((x) => x.status === "online").length;
   const bad = s.students.filter((x) => ["violation", "suspect", "closed", "absent"].includes(x.status)).length;
+  const copyAddr = (a: string) => {
+    navigator.clipboard?.writeText(a);
+    setCopiedAddr(a);
+    setTimeout(() => setCopiedAddr((cur) => (cur === a ? null : cur)), 1500);
+  };
 
   return (
-    <header className="flex flex-wrap items-center gap-3 border-b bg-card px-4 py-2.5">
-      <div>
-        <div className="text-sm font-semibold">{s.exam_name || "آزمون"}</div>
-        <div className="text-xs text-muted-foreground">
-          {s.is_central ? "TA مرکزی" : "TA"} · {s.ta_name} · <span className="num">:{s.listen_port}</span>
+    <header className="space-y-2 border-b bg-card px-4 py-2.5">
+      <div className="flex flex-wrap items-center gap-3">
+        <div>
+          <div className="text-sm font-semibold">{s.exam_name || "آزمون"}</div>
+          <div className="text-xs text-muted-foreground">
+            {s.is_central ? "TA مرکزی" : "TA"} · {s.ta_name} · <span className="num">:{s.listen_port}</span>
+          </div>
+        </div>
+        <Badge tone={s.phase === "running" ? "ok" : s.phase === "paused" ? "warn" : s.phase === "ended" ? "neutral" : "info"}>{phaseLabel[s.phase]}</Badge>
+        <button
+          className="num flex items-center gap-1.5 rounded-md border bg-muted px-2.5 py-1 text-sm font-semibold tracking-widest"
+          title="کپی کد اتاق"
+          onClick={() => navigator.clipboard?.writeText(s.room_code)}
+        >
+          {s.room_code} <Copy className="size-3.5 opacity-60" />
+        </button>
+        <div className="flex items-center gap-3 text-xs">
+          <span className="flex items-center gap-1"><Users className="size-3.5" /><span className="num">{online}/{s.roster_count}</span> آنلاین</span>
+          <span className={cn("flex items-center gap-1", bad && "font-semibold text-danger")}><AlertTriangle className="size-3.5" /><span className="num">{bad}</span> مشکل</span>
+          <span className="text-muted-foreground">TAهای متصل: <span className="num">{s.peers.length + 1}</span></span>
+          {s.required_ssid && (
+            <span className="text-muted-foreground" title="وای‌فای الزامی TA مرکزی">
+              Wi-Fi: <span className="num" dir="ltr">{s.required_ssid}</span>
+            </span>
+          )}
+        </div>
+        <div className="mr-auto flex flex-wrap gap-2">
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => {
+              const text = prompt("متن نوتیفیکیشن همگانی برای همه دانشجوها:");
+              if (text && text.trim()) notifyAll.mutate(text.trim());
+            }}
+          >
+            <Bell className="size-3.5" /> نوتیف به همه
+          </Button>
+          <Button variant="outline" size="sm" onClick={() => clearAll.mutate()}>
+            <Eraser className="size-3.5" /> بستن همه قرمزها
+          </Button>
+          {s.is_central && s.phase === "pending" && (
+            <Button size="sm" disabled={s.roster_count === 0} onClick={() => confirm("آزمون شروع شود؟") && start.mutate()}>
+              <Play className="size-3.5" /> شروع آزمون
+            </Button>
+          )}
+          {s.is_central && s.phase === "running" && (
+            <Button variant="outline" size="sm" onClick={() => confirm("آزمون موقتاً متوقف شود؟ فایروال دانشجوها غیرفعال می‌شود و بدون تخلف یا غیبت می‌توانند برنامه را ببندند.") && pause.mutate()}>
+              <Pause className="size-3.5" /> توقف موقت
+            </Button>
+          )}
+          {s.is_central && s.phase === "paused" && (
+            <Button size="sm" onClick={() => confirm("آزمون از سر گرفته شود؟") && resume.mutate()}>
+              <Play className="size-3.5" /> از سرگیری آزمون
+            </Button>
+          )}
+          {s.is_central && (s.phase === "running" || s.phase === "paused") && (
+            <Button variant="danger" size="sm" onClick={() => confirm("پایان آزمون برای همه؟") && end.mutate()}>
+              <Square className="size-3.5" /> پایان آزمون
+            </Button>
+          )}
         </div>
       </div>
-      <Badge tone={s.phase === "running" ? "ok" : s.phase === "paused" ? "warn" : s.phase === "ended" ? "neutral" : "info"}>{phaseLabel[s.phase]}</Badge>
-      <button
-        className="num flex items-center gap-1.5 rounded-md border bg-muted px-2.5 py-1 text-sm font-semibold tracking-widest"
-        title="کپی کد اتاق"
-        onClick={() => navigator.clipboard?.writeText(s.room_code)}
-      >
-        {s.room_code} <Copy className="size-3.5 opacity-60" />
-      </button>
-      <div className="flex items-center gap-3 text-xs">
-        <span className="flex items-center gap-1"><Users className="size-3.5" /><span className="num">{online}/{s.roster_count}</span> آنلاین</span>
-        <span className={cn("flex items-center gap-1", bad && "font-semibold text-danger")}><AlertTriangle className="size-3.5" /><span className="num">{bad}</span> مشکل</span>
-        <span className="text-muted-foreground">TAهای متصل: <span className="num">{s.peers.length + 1}</span></span>
-        {s.required_ssid && (
-          <span className="text-muted-foreground" title="وای‌فای الزامی TA مرکزی">
-            Wi-Fi: <span className="num" dir="ltr">{s.required_ssid}</span>
-          </span>
-        )}
-      </div>
-      <div className="mr-auto flex gap-2">
-        <Button
-          variant="outline"
-          size="sm"
-          onClick={() => {
-            const text = prompt("متن نوتیفیکیشن همگانی برای همه دانشجوها:");
-            if (text && text.trim()) notifyAll.mutate(text.trim());
-          }}
-        >
-          <Bell className="size-3.5" /> نوتیف به همه
-        </Button>
-        <Button variant="outline" size="sm" onClick={() => clearAll.mutate()}>
-          <Eraser className="size-3.5" /> بستن همه قرمزها
-        </Button>
-        {s.is_central && s.phase === "pending" && (
-          <Button size="sm" disabled={s.roster_count === 0} onClick={() => confirm("آزمون شروع شود؟") && start.mutate()}>
-            <Play className="size-3.5" /> شروع آزمون
-          </Button>
-        )}
-        {s.is_central && s.phase === "running" && (
-          <Button variant="outline" size="sm" onClick={() => confirm("آزمون موقتاً متوقف شود؟ فایروال دانشجوها غیرفعال می‌شود و بدون تخلف یا غیبت می‌توانند برنامه را ببندند.") && pause.mutate()}>
-            <Pause className="size-3.5" /> توقف موقت
-          </Button>
-        )}
-        {s.is_central && s.phase === "paused" && (
-          <Button size="sm" onClick={() => confirm("آزمون از سر گرفته شود؟") && resume.mutate()}>
-            <Play className="size-3.5" /> از سرگیری آزمون
-          </Button>
-        )}
-        {s.is_central && (s.phase === "running" || s.phase === "paused") && (
-          <Button variant="danger" size="sm" onClick={() => confirm("پایان آزمون برای همه؟") && end.mutate()}>
-            <Square className="size-3.5" /> پایان آزمون
-          </Button>
+      <div className="flex flex-wrap items-center gap-1.5 border-t pt-2 text-xs">
+        <span className="text-muted-foreground">آدرس دستی TA:</span>
+        {s.local_addrs && s.local_addrs.length > 0 ? (
+          s.local_addrs.map((addr) => (
+            <button
+              key={addr}
+              className="num inline-flex items-center gap-1 rounded border bg-muted/70 px-2 py-0.5 text-xs hover:bg-muted"
+              title="کلیک برای کپی آدرس دستی"
+              onClick={() => copyAddr(addr)}
+            >
+              {addr}
+              {copiedAddr === addr ? <span className="text-ok">✓</span> : <Copy className="size-3 opacity-60" />}
+            </button>
+          ))
+        ) : (
+          <span className="num text-muted-foreground">:{s.listen_port}</span>
         )}
       </div>
     </header>
@@ -197,7 +223,7 @@ function Students({ s, onOpen }: { s: Snapshot; onOpen: (id: string) => void }) 
           return s.phase === "pending" || !s.start_ms ? <span className="text-muted-foreground">—</span> : <span className={cn("num font-semibold", v >= 95 ? "text-ok" : v >= 80 ? "text-warn" : "text-danger")}>{v}٪</span>;
         },
       }),
-      ch.accessor("last_seen_ms", { header: "آخرین پیام", cell: (c) => <span className="num text-muted-foreground">{ago(s.now_ms, c.getValue())}</span> }),
+      ch.accessor("last_seen_ms", { header: "آخرین پیام", cell: (c) => <span className="tabular-nums text-muted-foreground" dir="rtl">{ago(s.now_ms, c.getValue())}</span> }),
       ch.accessor("violations", { header: "تخلف", cell: (c) => <span className={cn("num", c.getValue() > 0 && "font-semibold text-danger")}>{c.getValue()}</span> }),
       ch.display({
         id: "gaps",

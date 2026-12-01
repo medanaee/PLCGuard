@@ -248,6 +248,93 @@ pub fn diff(old: &NetSnap, new: &NetSnap) -> Vec<String> {
     out
 }
 
+/// Whether an interface name looks like a VPN tunnel or virtual hypervisor switch.
+pub fn is_virtual_iface(name: &str) -> bool {
+    let l = name.to_ascii_lowercase();
+    ["tun", "tap", "xray", "vethernet", "docker", "wsl", "vbox", "vmware", "hyper-v", "tailscale", "wg", "virbr", "utun", "sing-box", "clash", "mihomo", "openvpn", "wireguard", "nordlynx", "zerotier"]
+        .iter()
+        .any(|k| l.contains(k))
+}
+
+/// All non-loopback, non-link-local IPv4 networks `(iface_name, ip, prefix)`, sorted with real Wi-Fi/LAN first.
+pub fn local_ipv4_networks() -> Vec<(String, std::net::Ipv4Addr, u8)> {
+    let nets = Networks::new_with_refreshed_list();
+    let mut out = Vec::new();
+    for (name, data) in &nets {
+        for n in data.ip_networks() {
+            if let IpAddr::V4(v4) = n.addr {
+                if !v4.is_loopback() && !v4.is_link_local() && !v4.is_unspecified() {
+                    out.push((name.clone(), v4, n.prefix));
+                }
+            }
+        }
+    }
+    out.sort_by_key(|(name, _, _)| {
+        let l = name.to_ascii_lowercase();
+        let rank = if is_virtual_iface(&l) {
+            2
+        } else if l.contains("wi-fi") || l.contains("wifi") || l.contains("wlan") || l.starts_with("wl") || l == "en0" {
+            0
+        } else {
+            1
+        };
+        (rank, name.clone())
+    });
+    out
+}
+
+/// Deduplicated non-loopback IPv4 addresses of this machine (real Wi-Fi/LAN first, then others).
+pub fn local_ipv4_list() -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for (_, ip, _) in local_ipv4_networks() {
+        let s = ip.to_string();
+        if seen.insert(s.clone()) {
+            out.push(s);
+        }
+    }
+    out
+}
+
+/// Directed subnet broadcast address for `ip/prefix` (e.g. `172.30.19.215/23` -> `172.30.19.255`).
+pub fn directed_broadcast(ip: std::net::Ipv4Addr, prefix: u8) -> Option<std::net::Ipv4Addr> {
+    if prefix == 0 || prefix >= 31 {
+        return None;
+    }
+    let mask = !0u32 << (32 - prefix);
+    let bcast = (u32::from(ip) & mask) | !mask;
+    Some(std::net::Ipv4Addr::from(bcast))
+}
+
+/// Host IPv4 addresses in `ip/prefix` (capped at `/22` = 1024 IPs), prioritizing the `/24` around `ip` first.
+pub fn subnet_hosts(ip: std::net::Ipv4Addr, prefix: u8) -> Vec<std::net::Ipv4Addr> {
+    if prefix >= 31 {
+        return vec![];
+    }
+    let eff_prefix = prefix.max(22); // cap to at most 1024 addresses
+    let ip_u = u32::from(ip);
+    let mask = !0u32 << (32 - eff_prefix);
+    let net = ip_u & mask;
+    let bcast = net | !mask;
+    let my_slash24 = ip_u & 0xFFFF_FF00;
+
+    let mut same24 = Vec::new();
+    let mut rest = Vec::new();
+    for h in (net + 1)..bcast {
+        if h == ip_u {
+            continue;
+        }
+        let addr = std::net::Ipv4Addr::from(h);
+        if (h & 0xFFFF_FF00) == my_slash24 {
+            same24.push(addr);
+        } else {
+            rest.push(addr);
+        }
+    }
+    same24.extend(rest);
+    same24
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -294,5 +381,20 @@ mod tests {
     #[test]
     fn snapshot_runs_here() {
         let _ = snapshot();
+    }
+
+    #[test]
+    fn broadcast_and_subnet_hosts() {
+        let ip: std::net::Ipv4Addr = "172.30.19.215".parse().unwrap();
+        assert_eq!(directed_broadcast(ip, 23), Some("172.30.19.255".parse().unwrap()));
+        assert_eq!(directed_broadcast(ip, 24), Some("172.30.19.255".parse().unwrap()));
+        let hosts24 = subnet_hosts(ip, 24);
+        assert_eq!(hosts24.len(), 253); // 254 minus self
+        assert!(!hosts24.contains(&ip));
+        let hosts23 = subnet_hosts(ip, 23);
+        assert_eq!(hosts23.len(), 509); // 510 minus self
+        // First 253 entries should be from the same /24 (172.30.19.x)
+        assert_eq!(hosts23[0].octets()[2], 19);
+        let _ = local_ipv4_list();
     }
 }

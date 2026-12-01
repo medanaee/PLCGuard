@@ -165,6 +165,7 @@ pub struct Snapshot {
     pub start_ms: Option<i64>,
     pub end_ms: Option<i64>,
     pub listen_port: u16,
+    pub local_addrs: Vec<String>,
     pub allowlist: Vec<String>,
     pub grace_s: u32,
     pub presence_tolerance_s: u32,
@@ -799,6 +800,11 @@ impl Inner {
             })
             .collect();
 
+        let port = self.port.load(Ordering::Relaxed);
+        let local_addrs = plcguard_student_engine::netwatch::local_ipv4_list()
+            .into_iter()
+            .map(|ip| format!("{ip}:{port}"))
+            .collect();
         let repo = self.repo.lock().unwrap_or_else(|e| e.into_inner()).clone();
         Snapshot {
             configured: true,
@@ -816,7 +822,8 @@ impl Inner {
             .into(),
             start_ms,
             end_ms,
-            listen_port: self.port.load(Ordering::Relaxed),
+            listen_port: port,
+            local_addrs,
             allowlist: allow,
             grace_s: grace,
             presence_tolerance_s: (tol_ms / 1000) as u32,
@@ -884,6 +891,7 @@ impl Inner {
     fn activate(self: &Arc<Self>, ex: Exam) {
         *self.exam.lock().unwrap_or_else(|e| e.into_inner()) = Some(ex.clone());
         net::start_mdns(self, &ex);
+        net::start_udp_beacon(self, &ex);
         self.dirty();
     }
 }

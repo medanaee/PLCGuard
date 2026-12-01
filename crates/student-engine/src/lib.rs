@@ -491,7 +491,9 @@ async fn link_manager(sh: Arc<Shared>) {
         let _ = addr_tx.send(a.clone());
     }
     if !sh.cfg.light {
-        discovery(sh.cfg.room_code.clone(), addr_tx);
+        discovery(sh.cfg.room_code.clone(), addr_tx.clone());
+        tokio::spawn(udp_discovery(sh.clone(), addr_tx.clone()));
+        tokio::spawn(subnet_scan(sh.clone(), addr_tx));
     }
     let mut known: HashSet<String> = HashSet::new();
     while let Some(a) = addr_rx.recv().await {
@@ -522,6 +524,84 @@ fn discovery(room: String, out: mpsc::UnboundedSender<String>) {
             }
         }
     });
+}
+
+/// Layer 2 discovery: listens for TA UDP broadcast beacons on `DISCOVERY_UDP_PORT`.
+async fn udp_discovery(sh: Arc<Shared>, out: mpsc::UnboundedSender<String>) {
+    let want = normalise_room_code(&sh.cfg.room_code).to_lowercase();
+    let Ok(sock) = tokio::net::UdpSocket::bind(("0.0.0.0", DISCOVERY_UDP_PORT)).await else { return };
+    let mut buf = [0u8; 256];
+    loop {
+        if sh.stopping.load(Ordering::SeqCst) {
+            return;
+        }
+        let Ok(Ok((n, peer))) = timeout(Duration::from_secs(2), sock.recv_from(&mut buf)).await else {
+            continue;
+        };
+        let Ok(txt) = std::str::from_utf8(&buf[..n]) else { continue };
+        let mut parts = txt.trim().split('|');
+        if parts.next() != Some("PLCGUARD") {
+            continue;
+        }
+        let rc = parts.next().unwrap_or("");
+        let port: u16 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(DEFAULT_PORT);
+        if rc.eq_ignore_ascii_case(&want) {
+            let _ = out.send(format!("{}:{port}", peer.ip()));
+        }
+    }
+}
+
+/// Layer 3 discovery: fast parallel TCP unicast scan of the student's local subnet on `DEFAULT_PORT`.
+/// Runs only if not yet accepted by any TA (so mDNS/UDP/manual hits skip scanning completely).
+async fn subnet_scan(sh: Arc<Shared>, out: mpsc::UnboundedSender<String>) {
+    let sem = Arc::new(tokio::sync::Semaphore::new(64));
+    // Give mDNS / UDP broadcast / manual address 2 seconds to connect first.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    while !sh.stopping.load(Ordering::SeqCst) {
+        let already_ok = sh.ui.lock().unwrap_or_else(|e| e.into_inner()).accepted;
+        if !already_ok {
+            let nets = netwatch::local_ipv4_networks();
+            let mut candidates = Vec::new();
+            let mut seen = HashSet::new();
+            // Prefer real Wi-Fi/LAN adapters first; fall back to all private IPv4 if none.
+            let real: Vec<_> = nets.iter().filter(|(n, _, _)| !netwatch::is_virtual_iface(n)).cloned().collect();
+            let chosen = if real.is_empty() { nets } else { real };
+            for (_, ip, prefix) in chosen.into_iter().take(2) {
+                for h in netwatch::subnet_hosts(ip, prefix) {
+                    if seen.insert(h) {
+                        candidates.push(h);
+                    }
+                }
+            }
+            let mut handles = Vec::new();
+            for ip in candidates {
+                if sh.stopping.load(Ordering::SeqCst) || sh.ui.lock().unwrap_or_else(|e| e.into_inner()).accepted {
+                    break;
+                }
+                let Ok(permit) = sem.clone().acquire_owned().await else { break };
+                let out2 = out.clone();
+                let sh2 = sh.clone();
+                handles.push(tokio::spawn(async move {
+                    let _p = permit;
+                    if sh2.stopping.load(Ordering::SeqCst) || sh2.ui.lock().unwrap_or_else(|e| e.into_inner()).accepted {
+                        return;
+                    }
+                    if let Ok(Ok(_stream)) = timeout(Duration::from_millis(350), TcpStream::connect((ip, DEFAULT_PORT))).await {
+                        let _ = out2.send(format!("{ip}:{DEFAULT_PORT}"));
+                    }
+                }));
+            }
+            for h in handles {
+                let _ = h.await;
+            }
+        }
+        for _ in 0..15 {
+            if sh.stopping.load(Ordering::SeqCst) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
 }
 
 async fn link_loop(sh: Arc<Shared>, addr: String) {

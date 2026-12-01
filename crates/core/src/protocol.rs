@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 
 pub const PROTO_V: u8 = 1;
 pub const DEFAULT_PORT: u16 = 47820;
+pub const DISCOVERY_UDP_PORT: u16 = 47821;
 pub const MDNS_SERVICE: &str = "_plcguard._tcp.local.";
 pub const CTX_CERT: &str = "plcguard/cert/v1";
 pub const CTX_TA: &str = "plcguard/ta-payload/v1";
