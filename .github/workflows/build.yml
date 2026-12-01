@@ -4,7 +4,7 @@ on:
   push:
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: desktop-build-${{ github.ref }}
@@ -71,4 +71,33 @@ jobs:
             target/${{ matrix.target }}/release/bundle/**/*.AppImage
             target/${{ matrix.target }}/release/bundle/**/*.dmg
           if-no-files-found: error
-          retention-days: 30
+          retention-days: 1
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: contains(github.event.head_commit.message, '[build]')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+      - name: Collect installers
+        run: |
+          mkdir -p flat
+          find release-assets -type f \( -name '*.msi' -o -name '*.exe' -o -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' -o -name '*.dmg' \) -exec cp -v {} flat/ \;
+          ls -lh flat/
+      - name: Create or update release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="build-${GITHUB_SHA::7}"
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" flat/* --clobber --repo "${{ github.repository }}"
+          else
+            gh release create "$TAG" flat/* \
+              --repo "${{ github.repository }}" \
+              --target "$GITHUB_SHA" \
+              --title "PLCGuard ($TAG)" \
+              --notes "Cross-platform Student & TA installers for commit \`${GITHUB_SHA::7}\`."
+          fi
