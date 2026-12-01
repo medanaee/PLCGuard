@@ -107,18 +107,100 @@ function Notices({ vpn, ai, vm, onClosed }: { vpn: string[]; ai: string[]; vm: s
   );
 }
 
+function AdminNotice({ isAdmin, os }: { isAdmin: boolean; os?: string }) {
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [pw, setPw] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  if (isAdmin) return null;
+
+  const isLinux = os ? os === "linux" : navigator.userAgent.toLowerCase().includes("linux");
+
+  const runElevate = async (password?: string) => {
+    setBusy(true);
+    setErr(null);
+    try {
+      await invoke("relaunch_elevated", { password: password ?? null });
+    } catch (e) {
+      setErr(String(e));
+    }
+    setBusy(false);
+  };
+
+  return (
+    <div className="rounded-lg border-2 border-warn bg-warn/10 p-3.5 text-xs">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <div className="font-bold text-warn">برنامه با دسترسی مدیر (Admin / Root) اجرا نشده است</div>
+          <p className="mt-0.5 text-muted-foreground">برای فعال‌سازی فایروال آزمون، برنامه باید با دسترسی مدیر باز شود.</p>
+        </div>
+        {!drawerOpen && (
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={busy}
+            onClick={() => (isLinux ? setDrawerOpen(true) : runElevate())}
+          >
+            {busy ? "در حال بازکردن مجدد…" : "اجرا با دسترسی مدیر"}
+          </Button>
+        )}
+      </div>
+      {drawerOpen && isLinux && (
+        <form
+          className="mt-3 space-y-2 rounded-md border bg-card p-3"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!busy) runElevate(pw);
+          }}
+        >
+          <Label>رمز عبور sudo لینوکس را وارد کنید</Label>
+          <Input
+            type="password"
+            dir="ltr"
+            autoFocus
+            placeholder="sudo password"
+            value={pw}
+            onChange={(e) => setPw(e.target.value)}
+          />
+          <div className="flex gap-2">
+            <Button type="submit" size="sm" className="flex-1" disabled={busy || !pw}>
+              {busy ? "در حال بررسی و اجرا با دسترسی روت…" : "تأیید و اجرا با دسترسی روت"}
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={busy}
+              onClick={() => {
+                setDrawerOpen(false);
+                setPw("");
+                setErr(null);
+              }}
+            >
+              انصراف
+            </Button>
+          </div>
+        </form>
+      )}
+      {err && <p className="mt-2 rounded bg-danger/10 p-1.5 text-danger">{err}</p>}
+    </div>
+  );
+}
+
 // -------------------------------------------------------------------- setup
 
 function Setup() {
   const found = useQuery({
     queryKey: ["findings"],
-    queryFn: () => invoke<{ vpn: string[]; ai: string[]; vm: string[]; vm_guest: string | null }>("vpn_status"),
+    queryFn: () => invoke<{ vpn: string[]; ai: string[]; vm: string[]; vm_guest: string | null; is_admin: boolean; os: string }>("vpn_status"),
     refetchInterval: 4000,
   });
   const vpnItems = found.data?.vpn ?? [];
   const aiItems = found.data?.ai ?? [];
   const vmItems = found.data?.vm ?? [];
   const vmGuest = found.data?.vm_guest ?? null;
+  const isAdmin = found.data?.is_admin ?? true;
+  const os = found.data?.os;
   const [room, setRoom] = useState(() => localStorage.getItem("room") ?? "");
   const [sid, setSid] = useState(() => localStorage.getItem("sid") ?? "");
   const [manual, setManual] = useState("");
@@ -140,6 +222,7 @@ function Setup() {
 
   return (
     <div className="space-y-3">
+      <AdminNotice isAdmin={isAdmin} os={os} />
       <VmGuestBanner reason={vmGuest} />
       <Notices vpn={vpnItems} ai={aiItems} vm={vmItems} onClosed={() => found.refetch()} />
       <Card>
@@ -238,14 +321,7 @@ function FirewallCard({ s }: { s: UiState }) {
             {s.allowlist.join("  ·  ")}
           </p>
         )}
-        {!s.is_admin && (
-          <div className="rounded-md bg-warn/10 p-2 text-xs text-warn">
-            برنامه با دسترسی مدیر اجرا نشده است.
-            <Button size="sm" variant="outline" className="mr-2" onClick={() => invoke("relaunch_elevated")}>
-              اجرای دوباره با دسترسی مدیر
-            </Button>
-          </div>
-        )}
+        {!s.is_admin && <AdminNotice isAdmin={false} />}
         {(err || s.firewall_error) && <p className="num rounded bg-danger/10 p-2 text-xs text-danger">{err ?? s.firewall_error}</p>}
         <Button className="w-full" size="lg" disabled={busy || !s.accepted || dirty || s.phase === "ended"} onClick={enable}>
           {busy ? "در حال فعال‌سازی…" : "فعال‌سازی"}

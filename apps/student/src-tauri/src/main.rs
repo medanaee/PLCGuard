@@ -110,23 +110,34 @@ struct Findings {
     ai: Vec<String>,
     vm: Vec<String>,
     vm_guest: Option<String>,
+    is_admin: bool,
+    os: String,
 }
 
-/// VPN/proxy, AI-app, virtual-machine and guest-VM signs right now (first screen, before a session exists).
+/// VPN/proxy, AI-app, virtual-machine, guest-VM and privilege status right now (first screen, before a session exists).
 #[tauri::command]
 async fn vpn_status() -> Findings {
     tauri::async_runtime::spawn_blocking(|| {
         use plcguard_core::protocol::{default_ai_procs, default_vm_procs, default_vpn};
-        use plcguard_student_engine::{vm_guest, vpn};
+        use plcguard_student_engine::{fw, vm_guest, vpn};
         Findings {
             vpn: vpn::detect(&default_vpn()),
             ai: vpn::detect_ai(&default_ai_procs()),
             vm: vpn::detect_vm(&default_vm_procs()),
             vm_guest: vm_guest::detect(),
+            is_admin: fw::is_admin(),
+            os: std::env::consts::OS.into(),
         }
     })
     .await
-    .unwrap_or(Findings { vpn: vec![], ai: vec![], vm: vec![], vm_guest: None })
+    .unwrap_or(Findings {
+        vpn: vec![],
+        ai: vec![],
+        vm: vec![],
+        vm_guest: None,
+        is_admin: false,
+        os: std::env::consts::OS.into(),
+    })
 }
 
 /// Automatically closes unauthorized apps ("vpn" | "ai" | "vm" | "all").
@@ -236,41 +247,88 @@ async fn refresh_my_uploads(st: State<'_, App>) -> Result<Vec<plcguard_core::pro
     engine(&st)?.refresh_my_uploads().await
 }
 
-/// Restart this app with administrator/root rights (needed for precise packet capture).
+/// Restart this app with administrator/root rights.
+/// On Linux, accepts the user's `sudo` password from the in-app dialog, verifies it, and relaunches as root.
 #[tauri::command]
-async fn relaunch_elevated(app: AppHandle, st: State<'_, App>) -> Result<(), String> {
+async fn relaunch_elevated(app: AppHandle, st: State<'_, App>, password: Option<String>) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let eng = st.engine.lock().unwrap().clone();
-    if let Some(e) = eng {
-        e.stop().await;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        std::process::Command::new("powershell")
-            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &format!("Start-Process -FilePath '{}' -Verb RunAs", exe.display())])
-            .creation_flags(0x0800_0000)
-            .spawn()
-            .map_err(|e| e.to_string())?;
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let script = format!("do shell script \"'{}' >/dev/null 2>&1 &\" with administrator privileges", exe.display());
-        std::process::Command::new("osascript").args(["-e", &script]).spawn().map_err(|e| e.to_string())?;
-    }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let _ = std::process::Command::new("xhost").arg("+SI:localuser:root").status();
-        let var = |k: &str| format!("{k}={}", std::env::var(k).unwrap_or_default());
-        std::process::Command::new("pkexec")
-            .arg("env")
-            .args([var("DISPLAY"), var("XAUTHORITY"), var("WAYLAND_DISPLAY"), var("XDG_RUNTIME_DIR"), "GDK_BACKEND=x11".to_string()])
-            .arg(&exe)
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let pw = password.unwrap_or_default();
+        if pw.is_empty() {
+            return Err("لطفاً رمز عبور sudo را وارد کنید".into());
+        }
+        // Verify password first before closing the current window.
+        let mut check = Command::new("sudo")
+            .args(["-S", "-k", "-v"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| format!("اجرای sudo ناموفق بود: {e}"))?;
+        if let Some(mut stdin) = check.stdin.take() {
+            let _ = writeln!(stdin, "{pw}");
+        }
+        let out = check.wait_with_output().map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err("رمز عبور sudo اشتباه است".into());
+        }
+
+        let eng = st.engine.lock().unwrap().clone();
+        if let Some(e) = eng {
+            e.stop().await;
+        }
+        let _ = Command::new("xhost").arg("+SI:localuser:root").status();
+        let var = |k: &str| format!("{k}={}", std::env::var(k).unwrap_or_default());
+        let mut child = Command::new("sudo")
+            .args(["-S", "-b", "env"])
+            .args([
+                var("DISPLAY"),
+                var("XAUTHORITY"),
+                var("WAYLAND_DISPLAY"),
+                var("XDG_RUNTIME_DIR"),
+                "GDK_BACKEND=x11".to_string(),
+                "WEBKIT_DISABLE_DMABUF_RENDERER=1".to_string(),
+            ])
+            .arg(&exe)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("اجرای نسخه روت ناموفق بود: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = writeln!(stdin, "{pw}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        app.exit(0);
+        return Ok(());
     }
-    app.exit(0);
-    Ok(())
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    {
+        let _ = password;
+        let eng = st.engine.lock().unwrap().clone();
+        if let Some(e) = eng {
+            e.stop().await;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            std::process::Command::new("powershell")
+                .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &format!("Start-Process -FilePath '{}' -Verb RunAs", exe.display())])
+                .creation_flags(0x0800_0000)
+                .spawn()
+                .map_err(|e| e.to_string())?;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let script = format!("do shell script \"'{}' >/dev/null 2>&1 &\" with administrator privileges", exe.display());
+            std::process::Command::new("osascript").args(["-e", &script]).spawn().map_err(|e| e.to_string())?;
+        }
+        app.exit(0);
+        Ok(())
+    }
 }
 fn main() {
     // helper modes of the same executable (never open a window)
