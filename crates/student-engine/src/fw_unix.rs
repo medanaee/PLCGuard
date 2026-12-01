@@ -48,7 +48,7 @@ fn nft_script(r: &Rules) -> String {
            set allow6 {{ type ipv6_addr; flags interval; {} }}\n\
            set dns4 {{ type ipv4_addr; {} }}\n\
            set dns6 {{ type ipv6_addr; {} }}\n\
-           chain out {{\n\
+           chain plc_output {{\n\
              type filter hook output priority -200; policy accept;\n\
              oifname \"lo\" accept\n\
              ip daddr @allow4 accept\n\
@@ -60,7 +60,7 @@ fn nft_script(r: &Rules) -> String {
              ip6 daddr @dns6 meta l4proto {{ tcp, udp }} th dport 53 accept\n\
              reject with icmpx type admin-prohibited\n\
            }}\n\
-           chain fwd {{ type filter hook forward priority -200; policy drop; }}\n\
+           chain plc_forward {{ type filter hook forward priority -200; policy drop; }}\n\
          }}\n",
         elems(a4),
         elems(a6),

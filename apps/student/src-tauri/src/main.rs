@@ -214,6 +214,7 @@ async fn relaunch_elevated(app: AppHandle, st: State<'_, App>) -> Result<(), Str
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
+        let _ = std::process::Command::new("xhost").arg("+SI:localuser:root").status();
         let var = |k: &str| format!("{k}={}", std::env::var(k).unwrap_or_default());
         std::process::Command::new("pkexec")
             .arg("env")
