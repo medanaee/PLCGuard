@@ -155,6 +155,22 @@ mod tests {
     }
 
     #[test]
+    fn local_llm_and_vm_matching() {
+        let ai = plcguard_core::protocol::default_ai_procs();
+        for yes in ["ollama.exe", "ollama", "LM Studio.exe", "llama-server", "koboldcpp.exe", "gpt4all.exe", "jan.exe"] {
+            assert!(proc_listed(yes, &ai), "expected AI/LLM match: {yes}");
+        }
+        for no in ["Code.exe", "gcc.exe", "python.exe", "explorer.exe", "chrome.exe"] {
+            assert!(!proc_listed(no, &ai), "unexpected AI/LLM match: {no}");
+        }
+        let vm = plcguard_core::protocol::default_vm_procs();
+        for yes in ["vmware-vmx.exe", "VirtualBoxVM.exe", "qemu-system-x86_64"] {
+            assert!(proc_listed(yes, &vm), "expected VM match: {yes}");
+        }
+        assert!(!proc_listed("Code.exe", &vm));
+    }
+
+    #[test]
     fn detect_runs_here() {
         for f in detect(&plcguard_core::protocol::default_vpn()) {
             println!("FOUND: {f}");

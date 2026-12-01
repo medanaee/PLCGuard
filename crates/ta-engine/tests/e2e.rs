@@ -693,3 +693,175 @@ async fn file_repo_visibility_download_and_encrypted_upload_delete() {
     let (cnt1, _) = central.export_student_uploads_zip("810101234", &one_zip).unwrap();
     assert_eq!(cnt1, 1);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn default_params_and_saved_rosters_survive_reset_exam() {
+    let noop: plcguard_ta_engine::Sink = Arc::new(|_| {});
+    let ta = TaEngine::open(TaConfig { data_dir: dir("defaults-persist"), listen_port: 0 }, noop).await.unwrap();
+
+    // 1. DefaultParams clamping & persistence
+    let clamped = ta.save_default_params(plcguard_ta_engine::DefaultParams {
+        heartbeat_s: 5,
+        silence_warn_s: 20,
+        grace_s: 10, // smaller than warn+5 -> must be clamped to 25
+        presence_tolerance_s: 12,
+        max_upload_mb: 999, // >500 -> clamped to 500
+    });
+    assert_eq!(clamped.heartbeat_s, 5);
+    assert_eq!(clamped.silence_warn_s, 20);
+    assert_eq!(clamped.grace_s, 25);
+    assert_eq!(clamped.presence_tolerance_s, 12);
+    assert_eq!(clamped.max_upload_mb, 500);
+
+    // 2. Saved rosters: validation, deduplication, edit, delete
+    assert!(ta.save_roster_preset(None, "".into(), "810101234,Ali".into()).is_err());
+    assert!(ta.save_roster_preset(None, "Bad".into(), "not-an-id,Ali".into()).is_err());
+    let list = ta
+        .save_roster_preset(None, "Group A".into(), "810101234,Ali\n810101234,Ali Dup\n810101235,Sara".into())
+        .unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].count, 2);
+    let gid = list[0].id.clone();
+
+    let list = ta
+        .save_roster_preset(Some(gid.clone()), "Group A Updated".into(), "810101234,Ali\n810101235,Sara\n810101236,Reza".into())
+        .unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].name, "Group A Updated");
+    assert_eq!(list[0].count, 3);
+
+    let list = ta.save_roster_preset(None, "Group B".into(), "810109999,Neda".into()).unwrap();
+    assert_eq!(list.len(), 2);
+
+    // 3. New exam automatically picks up saved DefaultParams; 1-click roster import works
+    ta.create_exam("Midterm", "Boss", vec!["elearn.ut.ac.ir".into()], "").unwrap();
+    let snap = ta.snapshot();
+    assert_eq!(snap.silence_warn_s, 20);
+    assert_eq!(snap.grace_s, 25);
+    assert_eq!(snap.presence_tolerance_s, 12);
+    assert_eq!(snap.max_upload_mb, 500);
+
+    let imported = ta.set_roster(&list[0].text).unwrap();
+    assert_eq!(imported, 3);
+    assert_eq!(ta.snapshot().roster_count, 3);
+
+    // 4. reset_exam() wipes exam state but preserves DefaultParams and SavedRosters
+    ta.reset_exam();
+    assert!(!ta.snapshot().configured);
+    assert_eq!(ta.default_params().silence_warn_s, 20);
+    assert_eq!(ta.default_params().max_upload_mb, 500);
+    assert_eq!(ta.saved_rosters().len(), 2);
+
+    let after_del = ta.delete_roster_preset(gid);
+    assert_eq!(after_del.len(), 1);
+    assert_eq!(after_del[0].name, "Group B");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn signals_per_student_and_broadcast_deliver_and_toggle() {
+    let (central, ta2, room, caddr) = two_tas("signals").await;
+    central.set_roster("810101234,Ali\n810101235,Sara").unwrap();
+    wait_for("roster", || ta2.snapshot().roster_count == 2).await;
+    let addrs = vec![caddr.clone(), format!("127.0.0.1:{}", ta2.port())];
+
+    let s1 = student(&room, "810101234", &addrs, "sig1");
+    let s2 = student(&room, "810101235", &addrs, "sig2");
+    wait_for("both accepted", || s1.state().accepted && s1.state().tas.len() >= 2 && s2.state().accepted && s2.state().tas.len() >= 2).await;
+
+    // 1. TA2 sends per-student notify + blue border + sound to 810101234 only
+    ta2.signal_student("810101234", Some("لطفاً به میز جلو بیایید".into()), Some(true), Some(true)).unwrap();
+    wait_for("s1 receives signal", || {
+        let st = s1.state();
+        st.blue_border && st.sound && st.last_notify.as_deref() == Some("لطفاً به میز جلو بیایید")
+    })
+    .await;
+    wait_for("central reflects s1 signal", || {
+        central.snapshot().students.iter().any(|r| r.id == "810101234" && r.blue_border && r.sound)
+    })
+    .await;
+    // s2 must remain completely unaffected
+    assert!(!s2.state().blue_border);
+    assert!(!s2.state().sound);
+    assert!(s2.state().last_notify.is_none());
+
+    // 2. Toggle off blue border & sound on s1
+    ta2.signal_student("810101234", None, Some(false), Some(false)).unwrap();
+    wait_for("s1 signal cleared", || !s1.state().blue_border && !s1.state().sound).await;
+
+    // 3. Central sends broadcast notification ("*") -> reaches both students
+    central.signal_student("*", Some("۱۰ دقیقه تا پایان آزمون".into()), None, None).unwrap();
+    wait_for("both receive broadcast", || {
+        s1.state().last_notify.as_deref() == Some("۱۰ دقیقه تا پایان آزمون")
+            && s2.state().last_notify.as_deref() == Some("۱۰ دقیقه تا پایان آزمون")
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn upload_size_limit_encryption_and_open_close_enforced() {
+    let (central, ta2, room, caddr) = two_tas("uplim").await;
+    central.set_roster("810101234,Ali").unwrap();
+    wait_for("roster", || ta2.snapshot().roster_count == 1).await;
+    let st = student(&room, "810101234", &[caddr], "uplim");
+    wait_for("accepted", || st.state().accepted).await;
+
+    let work = dir("uplim-work");
+    std::fs::create_dir_all(&work).unwrap();
+    let small = work.join("small.txt");
+    let secret = b"TOP-SECRET-EXAM-SOLUTION-9876543210";
+    std::fs::write(&small, secret).unwrap();
+
+    // 1. Uploads closed by default -> rejected
+    assert!(st.upload_file("small.txt", &small).await.is_err());
+
+    // 2. Open uploads with 1 MB limit -> 1.2 MB file rejected, small file accepted
+    central.set_max_upload_mb(1).unwrap();
+    central.set_uploads_open(true).unwrap();
+    wait_for("uploads open 1MB", || st.state().uploads_open && st.state().max_upload_mb == 1).await;
+
+    let big = work.join("big.bin");
+    std::fs::write(&big, vec![0xABu8; 1_200_000]).unwrap();
+    assert!(st.upload_file("big.bin", &big).await.is_err());
+
+    let meta = st.upload_file("small.txt", &small).await.unwrap();
+    wait_for("ta sees upload", || central.snapshot().uploaded_files.len() == 1).await;
+
+    // 3. Stored blob is encrypted at rest and decrypts cleanly to exact plaintext
+    let out_dir = work.join("decrypted");
+    let saved = central.export_upload(&meta.id, &out_dir).unwrap();
+    assert_eq!(std::fs::read(&saved).unwrap(), secret);
+
+    // 4. Close uploads -> further uploads rejected
+    central.set_uploads_open(false).unwrap();
+    wait_for("uploads closed", || !st.state().uploads_open).await;
+    assert!(st.upload_file("small2.txt", &small).await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ta_failover_student_stays_online_when_central_stops() {
+    let (central, ta2, room, caddr) = two_tas("failover").await;
+    central.set_roster("810101234,Ali").unwrap();
+    wait_for("roster", || ta2.snapshot().roster_count == 1).await;
+    let addrs = vec![caddr.clone(), format!("127.0.0.1:{}", ta2.port())];
+
+    let st = student(&room, "810101234", &addrs, "failover");
+    wait_for("connected to both TAs", || st.state().accepted && st.state().tas.len() >= 2).await;
+
+    central.start_exam().unwrap();
+    wait_for("running", || st.state().phase == "running" && ta2.snapshot().phase == "running").await;
+
+    // Central TA shuts down / resets mid-exam -> student must stay connected to TA2
+    central.reset_exam();
+    sleep(Duration::from_millis(800)).await;
+    assert!(st.state().accepted);
+    assert!(st.state().tas.iter().any(|t| t.connected));
+    assert!(ta2.snapshot().students.iter().any(|r| r.id == "810101234" && matches!(r.status.as_str(), "online" | "nofw")));
+
+    // TA2 can still signal the student after central is gone
+    ta2.signal_student("810101234", Some("TA2 still here".into()), Some(true), None).unwrap();
+    wait_for("student gets TA2 signal after failover", || {
+        let s = st.state();
+        s.blue_border && s.last_notify.as_deref() == Some("TA2 still here")
+    })
+    .await;
+}
