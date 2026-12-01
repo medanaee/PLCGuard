@@ -563,25 +563,33 @@ async fn hwid_locks_student_to_laptop_for_exam_only() {
         .unwrap()
     };
 
-    // 1. First login binds 810101234 <-> laptop-A
+    // 1. Before exam starts (Pending): student can change laptop freely; latest login wins.
     let a1 = make("810101234", "laptop-A", "1");
     wait_for("a1 accepted", || a1.state().accepted).await;
     a1.stop().await;
 
-    // 2. Re-login from same laptop-A succeeds
-    let a2 = make("810101234", "laptop-A", "2");
-    wait_for("a2 accepted", || a2.state().accepted).await;
+    let a2 = make("810101234", "laptop-B", "2");
+    wait_for("a2 accepted before start", || a2.state().accepted).await;
+
+    // 2. Exam starts -> 810101234 is now locked to laptop-B (the latest laptop before start).
+    central.start_exam().unwrap();
+    wait_for("running", || a2.state().phase == "running" && ta2.snapshot().phase == "running").await;
     a2.stop().await;
 
-    // 3. Same student from a different laptop-B -> rejected
-    let other_laptop = make("810101234", "laptop-B", "3");
+    // 3. Re-login from same laptop-B succeeds
+    let a3 = make("810101234", "laptop-B", "3");
+    wait_for("a3 accepted on laptop-B", || a3.state().accepted).await;
+    a3.stop().await;
+
+    // 4. Same student from a different laptop-A -> rejected
+    let other_laptop = make("810101234", "laptop-A", "4");
     wait_for("other laptop rejected", || other_laptop.state().reject_reason.is_some()).await;
     assert!(!other_laptop.state().accepted);
     assert!(other_laptop.state().reject_reason.unwrap().contains("لپ‌تاپ"));
 
-    // 4. Another student trying to use laptop-A -> rejected
-    let other_student = make("810101235", "laptop-A", "4");
-    wait_for("other student on laptop-A rejected", || other_student.state().reject_reason.is_some()).await;
+    // 5. Another student trying to use laptop-B -> rejected
+    let other_student = make("810101235", "laptop-B", "5");
+    wait_for("other student on laptop-B rejected", || other_student.state().reject_reason.is_some()).await;
     assert!(!other_student.state().accepted);
 }
 

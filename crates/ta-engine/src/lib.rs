@@ -73,6 +73,7 @@ pub(crate) struct StudentRt {
     pub session: String,
     pub host: String,
     pub os: String,
+    pub hwid: String,
     pub conns: u32,
     pub last_seen_ms: i64,
     pub violations: u32,
@@ -590,15 +591,27 @@ impl Inner {
                         let (_, warn, _) = self.spec_params();
                         let now = now_ms();
                         let chunk_t0 = if prev_phase == Phase::Paused { now } else { t0 };
-                        for rt in self.sessions.lock().unwrap_or_else(|e| e.into_inner()).values_mut() {
-                            if prev_phase == Phase::Paused {
-                                rt.app_closing = false;
-                                rt.silence_alerted = false;
+                        let mut to_bind: Vec<(String, String)> = vec![];
+                        {
+                            let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+                            let hs = self.hwid_by_student.lock().unwrap_or_else(|e| e.into_inner());
+                            let sh = self.student_by_hwid.lock().unwrap_or_else(|e| e.into_inner());
+                            for (id, rt) in sessions.iter_mut() {
+                                if prev_phase == Phase::Paused {
+                                    rt.app_closing = false;
+                                    rt.silence_alerted = false;
+                                }
+                                if prev_phase == Phase::Pending && !rt.hwid.is_empty() && !hs.contains_key(id) && !sh.contains_key(&rt.hwid) {
+                                    to_bind.push((id.clone(), rt.hwid.clone()));
+                                }
+                                if rt.last_seen_ms > 0 && now - rt.last_seen_ms <= warn as i64 * 1000 && rt.chunk_start_ms == 0 && fw_ok(rt) {
+                                    rt.chunk_start_ms = chunk_t0;
+                                    rt.last_emit_ms = now;
+                                }
                             }
-                            if rt.last_seen_ms > 0 && now - rt.last_seen_ms <= warn as i64 * 1000 && rt.chunk_start_ms == 0 && fw_ok(rt) {
-                                rt.chunk_start_ms = chunk_t0;
-                                rt.last_emit_ms = now;
-                            }
+                        }
+                        for (id, hw) in to_bind {
+                            self.synced_event(&id, "hwid_bind", serde_json::json!({ "hwid": hw }));
                         }
                     }
                     true

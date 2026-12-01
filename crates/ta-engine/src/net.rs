@@ -176,8 +176,9 @@ async fn student_conn(inn: Arc<Inner>, s: TcpStream, cn: Nonce16, peer: SocketAd
         }
     }
 
-    // Enforce per-exam 1-to-1 lock between student_id and hardware ID (hwid).
-    if !student_hwid.is_empty() {
+    // Enforce per-exam 1-to-1 lock between student_id and hardware ID (hwid) once the exam has started.
+    // Before start (Pending), students may freely switch/fix their student ID; on start_exam, their latest laptop locks in.
+    if !student_hwid.is_empty() && inn.phase() != Phase::Pending {
         let mut need_bind = false;
         let conflict: Option<String> = {
             let hs = inn.hwid_by_student.lock().unwrap_or_else(|e| e.into_inner());
@@ -240,6 +241,9 @@ async fn student_conn(inn: Arc<Inner>, s: TcpStream, cn: Nonce16, peer: SocketAd
         let rt = m.entry(sid.clone()).or_default();
         rt.host = host.clone();
         rt.os = os.clone();
+        if !student_hwid.is_empty() {
+            rt.hwid = student_hwid.clone();
+        }
         rt.precise = precise;
         rt.app_closing = false; // a new session: the app is open again
         rt.conns += 1;
