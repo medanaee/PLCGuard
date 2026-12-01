@@ -63,6 +63,12 @@ fn student_detail(st: State<'_, App>, student: String) -> StudentDetail {
     st.eng.student_detail(&student)
 }
 
+/// Any TA: sends an OS notification and/or toggles blue border or mellow sound for one student.
+#[tauri::command]
+fn signal_student(st: State<'_, App>, student: String, notify: Option<String>, blue_border: Option<bool>, sound: Option<bool>) -> Result<(), String> {
+    st.eng.signal_student(&student, notify, blue_border, sound)
+}
+
 /// Any TA: lets a student take the exam offline (or withdraws it).
 #[tauri::command]
 fn grant_offline(st: State<'_, App>, student: String, allow: bool) -> Result<(), String> {
@@ -254,7 +260,7 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            get_snapshot, default_allowlist, save_default_allowlist, student_detail, grant_offline, save_offline_log, create_exam, join_exam, decide_join, update_spec, refresh_required_bssid, set_roster, start_exam, pause_exam, resume_exam, end_exam, clear_overlay, add_peer, reset_exam, save_export,
+            get_snapshot, default_allowlist, save_default_allowlist, student_detail, signal_student, grant_offline, save_offline_log, create_exam, join_exam, decide_join, update_spec, refresh_required_bssid, set_roster, start_exam, pause_exam, resume_exam, end_exam, clear_overlay, add_peer, reset_exam, save_export,
             stage_file_chunk, add_shared_file, remove_shared_file, set_files_visible, set_uploads_open, set_max_upload_mb, export_upload, export_all_uploads, export_student_uploads_zip, export_all_data_zip, export_reports_zip
         ])
         .run(tauri::generate_context!())

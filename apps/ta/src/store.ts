@@ -5,6 +5,7 @@ export interface StudentRow {
   last_violation: string; gaps_long: number; gaps_short: number; duplicate: boolean; restarts: number; in_roster: boolean;
   firewall: "on" | "off" | "unknown"; selftest: "ok" | "failed" | "unknown"; present_pct: number;
   offline: boolean; offline_requested: boolean; has_offline_log: boolean;
+  blue_border: boolean; sound: boolean;
 }
 export interface Alert { id: number; ts_ms: number; student_id: string; kind: string; text: string; level: "danger" | "warn" | "info"; domain: string }
 export interface SharedFileMeta { id: string; name: string; size: number; sha256: string }
@@ -26,7 +27,7 @@ export interface EventView { ts_ms: number; kind: string; process: string; detai
 export interface StudentDetail {
   id: string; name: string; from_ms: number; to_ms: number; running: boolean;
   present: [number, number][]; present_pct: number; tolerance_s: number; events: EventView[];
-  offline_granted: boolean; offline_requested: boolean; has_offline_log: boolean; firewall: "on" | "off" | "unknown"; selftest: "ok" | "failed" | "unknown";
+  offline_granted: boolean; offline_requested: boolean; has_offline_log: boolean; blue_border: boolean; sound: boolean; firewall: "on" | "off" | "unknown"; selftest: "ok" | "failed" | "unknown";
 }
 
 interface Store {

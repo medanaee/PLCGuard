@@ -258,6 +258,18 @@ pub enum TaPayload {
     ClearOverlay { cmd_id: String, student_id: Option<String>, ts_ms: i64 },
     /// A TA lets one student run in offline mode (or withdraws it).
     OfflineGrant { cmd_id: String, student_id: String, allow: bool, ts_ms: i64 },
+    /// Direct TA signal to one student: OS notification, soft blue border, or mellow continuous sound.
+    Signal {
+        cmd_id: String,
+        student_id: String,
+        #[serde(default)]
+        notify: Option<String>,
+        #[serde(default)]
+        blue_border: Option<bool>,
+        #[serde(default)]
+        sound: Option<bool>,
+        ts_ms: i64,
+    },
     /// Per-student answer to Hello.
     Verdict { student_id: String, session: String, accepted: bool, reason: String },
 }

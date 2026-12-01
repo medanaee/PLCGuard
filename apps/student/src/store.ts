@@ -5,6 +5,7 @@ export interface SharedFileMeta { id: string; name: string; size: number; sha256
 export interface UploadedFileMeta { id: string; student_id: string; name: string; size: number; ts_ms: number; sha256: string }
 export interface TransferStatus { name: string; phase: string; queue_pos: number; pct: number; detail: string }
 export interface UiState {
+  student_id: string;
   phase: "waiting" | "pending" | "running" | "paused" | "ended";
   exam_name: string;
   tas: TaLink[];
@@ -36,6 +37,10 @@ export interface UiState {
   my_uploads: UploadedFileMeta[];
   dl_status: TransferStatus | null;
   ul_status: TransferStatus | null;
+  blue_border: boolean;
+  sound: boolean;
+  last_notify_id: string;
+  last_notify: string | null;
 }
 
 interface Store {

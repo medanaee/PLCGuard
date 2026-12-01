@@ -162,6 +162,21 @@ impl TaEngine {
 
     // ---- offline mode
 
+    /// Any TA: sends a notification and/or toggles blue border or mellow sound on one student's screen.
+    pub fn signal_student(&self, student: &str, notify: Option<String>, blue_border: Option<bool>, sound: Option<bool>) -> R<()> {
+        let ex = self.inn.exam().ok_or("آزمونی تنظیم نشده")?;
+        let p = TaPayload::Signal {
+            cmd_id: plcguard_core::crypto::Nonce12::random().to_hex(),
+            student_id: student.into(),
+            notify: notify.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+            blue_border,
+            sound,
+            ts_ms: now_ms(),
+        };
+        self.publish(&ex, p);
+        Ok(())
+    }
+
     /// Any TA: lets one student take the exam offline (or withdraws it).
     pub fn grant_offline(&self, student: &str, allow: bool) -> R<()> {
         let ex = self.inn.exam().ok_or("آزمونی تنظیم نشده")?;
@@ -213,16 +228,16 @@ impl TaEngine {
             .filter(|e| e.kind == "presence")
             .filter_map(|e| Some((e.data.get("s")?.as_i64()?, e.data.get("e")?.as_i64()?)))
             .collect();
-        let (granted, requested, fw, selftest) = {
+        let (granted, requested, fw, selftest, blue_border, sound) = {
             let g = self.inn.sessions.lock().unwrap_or_else(|e| e.into_inner());
             match g.get(student) {
                 Some(rt) => {
                     if rt.chunk_start_ms > 0 {
                         iv.push((rt.chunk_start_ms, rt.last_seen_ms.max(rt.chunk_start_ms)));
                     }
-                    (rt.offline_granted, rt.offline_requested, rt.firewall, rt.selftest)
+                    (rt.offline_granted, rt.offline_requested, rt.firewall, rt.selftest, rt.blue_border, rt.sound)
                 }
-                None => (false, false, None, None),
+                None => (false, false, None, None, false, false),
             }
         };
         iv.sort();
@@ -279,6 +294,8 @@ impl TaEngine {
             offline_granted: granted,
             offline_requested: requested,
             has_offline_log: evs.iter().any(|e| e.kind == "offline_log"),
+            blue_border,
+            sound,
             firewall: match fw {
                 Some(true) => "on",
                 Some(false) => "off",
@@ -315,6 +332,8 @@ pub struct StudentDetail {
     pub offline_granted: bool,
     pub offline_requested: bool,
     pub has_offline_log: bool,
+    pub blue_border: bool,
+    pub sound: bool,
     pub firewall: String,
     pub selftest: String,
 }

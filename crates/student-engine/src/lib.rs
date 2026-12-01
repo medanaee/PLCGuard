@@ -54,6 +54,7 @@ pub struct TaLink {
 
 #[derive(Clone, Debug, Serialize, Default)]
 pub struct UiState {
+    pub student_id: String,
     pub phase: String, // "waiting" | "pending" | "running" | "ended"
     pub exam_name: String,
     pub tas: Vec<TaLink>,
@@ -93,6 +94,13 @@ pub struct UiState {
     pub my_uploads: Vec<UploadedFileMeta>,
     pub dl_status: Option<files::TransferStatus>,
     pub ul_status: Option<files::TransferStatus>,
+    /// Soft non-intrusive blue screen border toggled by a TA.
+    pub blue_border: bool,
+    /// Soft mellow continuous ambient melody toggled by a TA.
+    pub sound: bool,
+    /// Latest direct notification from a TA.
+    pub last_notify_id: String,
+    pub last_notify: Option<String>,
 }
 
 type Sink = Arc<dyn Fn(UiState) + Send + Sync>;
@@ -232,6 +240,8 @@ impl Shared {
                     self.update_ui(|u| {
                         u.finished = true;
                         u.overlay = None;
+                        u.blue_border = false;
+                        u.sound = false;
                     });
                 }
             }
@@ -249,6 +259,24 @@ impl Shared {
             TaPayload::OfflineGrant { cmd_id, student_id, allow, ts_ms } => {
                 if student_id == self.cfg.student_id && (now_ms() - ts_ms).abs() < 24 * 3600 * 1000 && self.seen_cmds.lock().unwrap_or_else(|e| e.into_inner()).insert(cmd_id) {
                     self.update_ui(|u| u.offline_allowed = allow);
+                }
+            }
+            TaPayload::Signal { cmd_id, student_id, notify, blue_border, sound, ts_ms } => {
+                if student_id == self.cfg.student_id && (now_ms() - ts_ms).abs() < 10 * 60 * 1000 && self.seen_cmds.lock().unwrap_or_else(|e| e.into_inner()).insert(cmd_id.clone()) {
+                    self.update_ui(|u| {
+                        if let Some(b) = blue_border {
+                            u.blue_border = b;
+                        }
+                        if let Some(s) = sound {
+                            u.sound = s;
+                        }
+                        if let Some(msg) = notify {
+                            if !msg.trim().is_empty() {
+                                u.last_notify_id = cmd_id;
+                                u.last_notify = Some(msg);
+                            }
+                        }
+                    });
                 }
             }
             TaPayload::Verdict { student_id, session, accepted, reason } => {
@@ -304,7 +332,7 @@ impl StudentEngine {
             sess: Identity::generate(),
             session: Nonce16::random().to_hex()[..16].to_string(),
             seq: AtomicU64::new(0),
-            ui: Mutex::new(UiState { phase: "waiting".into(), ..Default::default() }),
+            ui: Mutex::new(UiState { student_id: cfg.student_id.clone(), phase: "waiting".into(), ..Default::default() }),
             sink,
             root: Mutex::new(None),
             exam_id: Mutex::new(None),

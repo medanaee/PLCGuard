@@ -12,12 +12,86 @@ struct App {
 
 static OVERLAY_ON: AtomicBool = AtomicBool::new(false);
 static VPN_ON: AtomicBool = AtomicBool::new(false);
+static LAST_NOTIFY_ID: std::sync::LazyLock<Mutex<String>> = std::sync::LazyLock::new(|| Mutex::new(String::new()));
 
-/// Show / hide the full-screen, click-through red frame.
-fn sync_overlay(app: &AppHandle, on: bool) {
-    if OVERLAY_ON.swap(on, Ordering::SeqCst) == on {
+/// Sends a native OS notification (Windows Toast, macOS Notification Center, Linux notify-send under SUDO_USER).
+fn send_os_notification(body: &str) {
+    let text = body.trim().to_string();
+    if text.is_empty() {
         return;
     }
+    std::thread::spawn(move || {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let esc = text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('\'', "''");
+            let script = format!(
+                "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; \
+                 $xml = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02); \
+                 $nodes = $xml.GetElementsByTagName('text'); \
+                 $nodes.Item(0).AppendChild($xml.CreateTextNode('PLCGuard — پیام TA')) > $null; \
+                 $nodes.Item(1).AppendChild($xml.CreateTextNode('{esc}')) > $null; \
+                 $toast = [Windows.UI.Notifications.ToastNotification]::new($xml); \
+                 [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}}\\WindowsPowerShell\\v1.0\\powershell.exe').Show($toast)"
+            );
+            let _ = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
+                .creation_flags(0x0800_0000)
+                .status();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let esc = text.replace('\\', "\\\\").replace('"', "\\\"");
+            let script = format!("display notification \"{esc}\" with title \"PLCGuard\" subtitle \"پیام TA\"");
+            let _ = std::process::Command::new("osascript").args(["-e", &script]).status();
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            if let Ok(sudo_user) = std::env::var("SUDO_USER") {
+                let u = sudo_user.trim();
+                if !u.is_empty() && u != "root" {
+                    let uid = std::process::Command::new("id")
+                        .args(["-u", u])
+                        .output()
+                        .ok()
+                        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                        .unwrap_or_default();
+                    if !uid.is_empty() {
+                        let _ = std::process::Command::new("sudo")
+                            .args(["-u", u, "env", &format!("DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus"), "notify-send", "-a", "PLCGuard", "PLCGuard — پیام TA", &text])
+                            .status();
+                        return;
+                    }
+                }
+            }
+            let _ = std::process::Command::new("notify-send").args(["-a", "PLCGuard", "PLCGuard — پیام TA", &text]).status();
+        }
+    });
+}
+
+#[derive(serde::Serialize)]
+struct OverlayPayload {
+    red: bool,
+    blue: bool,
+    sid: String,
+    online: bool,
+    notify_id: String,
+    notify: Option<String>,
+}
+
+/// Show / update / hide the full-screen, click-through overlay (red/blue border, tiny top-center status pill, and TA toast).
+fn sync_overlay(app: &AppHandle, payload: Option<OverlayPayload>) {
+    let on = payload.is_some();
+    let was_on = OVERLAY_ON.swap(on, Ordering::SeqCst);
+    let js = payload.and_then(|p| serde_json::to_string(&serde_json::json!({
+        "red": p.red,
+        "blue": p.blue,
+        "sid": p.sid,
+        "online": p.online,
+        "notifyId": p.notify_id,
+        "notify": p.notify,
+    })).ok()).map(|j| format!("window.__setOverlay && window.__setOverlay({j});"));
+
     let a = app.clone();
     let _ = app.run_on_main_thread(move || {
         if !on {
@@ -26,8 +100,15 @@ fn sync_overlay(app: &AppHandle, on: bool) {
             }
             return;
         }
-        if a.get_webview_window("overlay").is_some() {
+        if let Some(w) = a.get_webview_window("overlay") {
+            let _ = w.set_always_on_top(true);
+            if let Some(code) = js {
+                let _ = w.eval(&code);
+            }
             return;
+        }
+        if was_on {
+            // Recreate if closed unexpectedly
         }
         let mut b = WebviewWindowBuilder::new(&a, "overlay", WebviewUrl::App("overlay.html".into()))
             .transparent(true)
@@ -47,6 +128,13 @@ fn sync_overlay(app: &AppHandle, on: bool) {
         if let Ok(w) = b.build() {
             let _ = w.set_ignore_cursor_events(true);
             let _ = w.set_always_on_top(true);
+            if let Some(code) = js {
+                let w2 = w.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    let _ = w2.eval(&code);
+                });
+            }
         }
     });
 }
@@ -64,7 +152,31 @@ async fn start_session(app: AppHandle, st: State<'_, App>, room_code: String, st
         .collect();
     let a = app.clone();
     let sink: Arc<dyn Fn(UiState) + Send + Sync> = Arc::new(move |s: UiState| {
-        sync_overlay(&a, s.overlay.is_some());
+        if !s.last_notify_id.is_empty() {
+            let mut last = LAST_NOTIFY_ID.lock().unwrap_or_else(|e| e.into_inner());
+            if *last != s.last_notify_id {
+                *last = s.last_notify_id.clone();
+                if let Some(ref msg) = s.last_notify {
+                    send_os_notification(msg);
+                }
+            }
+        }
+        let show_overlay = !s.finished && (s.accepted || s.overlay.is_some() || s.blue_border);
+        if show_overlay {
+            sync_overlay(
+                &a,
+                Some(OverlayPayload {
+                    red: s.overlay.is_some(),
+                    blue: s.blue_border,
+                    sid: s.student_id.clone(),
+                    online: s.tas.iter().any(|t| t.connected),
+                    notify_id: s.last_notify_id.clone(),
+                    notify: s.last_notify.clone(),
+                }),
+            );
+        } else {
+            sync_overlay(&a, None);
+        }
         // A VPN switching on pulls the main window to the front until it is closed again.
         let vpn_on = !s.vpn.is_empty() || !s.ai.is_empty() || !s.vm.is_empty();
         if VPN_ON.swap(vpn_on, Ordering::SeqCst) != vpn_on {
@@ -115,7 +227,7 @@ async fn leave_session(app: AppHandle, st: State<'_, App>) -> Result<(), String>
         *st.engine.lock().unwrap() = None;
         e.stop().await;
     }
-    sync_overlay(&app, false);
+    sync_overlay(&app, None);
     Ok(())
 }
 

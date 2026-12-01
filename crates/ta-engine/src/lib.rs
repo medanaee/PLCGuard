@@ -98,6 +98,8 @@ pub(crate) struct StudentRt {
     pub offline_requested: bool,
     pub offline_granted: bool,
     pub offline_log: bool,
+    pub blue_border: bool,
+    pub sound: bool,
     /// Start of the current stretch of continuous presence (0 = not present) and last time it was written out.
     pub chunk_start_ms: i64,
     pub last_emit_ms: i64,
@@ -134,6 +136,8 @@ pub struct StudentRow {
     pub offline: bool,
     pub offline_requested: bool,
     pub has_offline_log: bool,
+    pub blue_border: bool,
+    pub sound: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -642,6 +646,28 @@ impl Inner {
                 self.synced_event(&student_id, "offline_grant", serde_json::json!({ "allow": allow }));
                 true
             }
+            TaPayload::Signal { cmd_id, student_id, notify, blue_border, sound, .. } => {
+                if self.seen_cmds.lock().unwrap_or_else(|e| e.into_inner()).insert(cmd_id) {
+                    {
+                        let mut s = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+                        let rt = s.entry(student_id.clone()).or_default();
+                        if let Some(b) = blue_border {
+                            rt.blue_border = b;
+                        }
+                        if let Some(snd) = sound {
+                            rt.sound = snd;
+                        }
+                    }
+                    if let Some(msg) = notify {
+                        if !msg.trim().is_empty() {
+                            self.synced_event(&student_id, "ta_notify", serde_json::json!({ "detail": msg }));
+                        }
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
             TaPayload::Repo { version, files_visible, uploads_open, max_upload_mb, files } => {
                 let mut cur = self.repo.lock().unwrap_or_else(|e| e.into_inner());
                 if version > cur.version {
@@ -733,6 +759,8 @@ impl Inner {
                     offline: rt.offline_granted,
                     offline_requested: rt.offline_requested,
                     has_offline_log: rt.offline_log,
+                    blue_border: rt.blue_border,
+                    sound: rt.sound,
                     name: names.get(&id).cloned().unwrap_or_default(),
                     status: status.into(),
                     host: rt.host,

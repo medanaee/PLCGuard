@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useMutation } from "@tanstack/react-query";
 import { createColumnHelper, flexRender, getCoreRowModel, getSortedRowModel, useReactTable, type SortingState } from "@tanstack/react-table";
-import { AlertTriangle, Copy, Download, Eraser, Pause, Play, Square, Users } from "lucide-react";
+import { AlertTriangle, Bell, Copy, Download, Eraser, Monitor, Pause, Play, Square, Users, Volume2, VolumeX } from "lucide-react";
 import { Badge, Button, Card, CardContent, CardHeader, CardTitle, Input, Label, Textarea, cn } from "@plcguard/ui";
 import { Settings } from "./Settings";
 import { Defaults } from "./Defaults";
@@ -144,6 +144,10 @@ function Students({ s, onOpen }: { s: Snapshot; onOpen: (id: string) => void }) 
   const [filter, setFilter] = useState("all");
   const [sorting, setSorting] = useState<SortingState>([{ id: "status", desc: false }]);
   const clear = useMutation({ mutationFn: (id: string) => invoke("clear_overlay", { student: id }) });
+  const signal = useMutation({
+    mutationFn: (v: { id: string; notify?: string; blueBorder?: boolean; sound?: boolean }) =>
+      invoke("signal_student", { student: v.id, notify: v.notify ?? null, blueBorder: v.blueBorder ?? null, sound: v.sound ?? null }),
+  });
 
   const group = GROUPS.find((g) => g.key === filter) ?? GROUPS[0];
   const data = useMemo(
@@ -196,10 +200,43 @@ function Students({ s, onOpen }: { s: Snapshot; onOpen: (id: string) => void }) 
       ch.display({
         id: "act",
         header: "",
-        cell: (c) =>
-          c.row.original.status === "violation" || c.row.original.status === "nofw" ? (
-            <Button size="sm" variant="outline" onClick={(e) => { e.stopPropagation(); clear.mutate(c.row.original.id); }}>بستن قرمز</Button>
-          ) : null,
+        cell: (c) => {
+          const r = c.row.original;
+          return (
+            <div className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
+              <Button
+                size="sm"
+                variant="outline"
+                title="ارسال نوتیفیکیشن"
+                onClick={() => {
+                  const text = prompt(`پیام نوتیفیکیشن برای ${r.id}:`);
+                  if (text && text.trim()) signal.mutate({ id: r.id, notify: text.trim() });
+                }}
+              >
+                <Bell className="size-3.5" />
+              </Button>
+              <Button
+                size="sm"
+                variant={r.blue_border ? "default" : "outline"}
+                title={r.blue_border ? "بستن حاشیه آبی" : "آبی کردن کنار صفحه"}
+                onClick={() => signal.mutate({ id: r.id, blueBorder: !r.blue_border })}
+              >
+                <Monitor className="size-3.5" />
+              </Button>
+              <Button
+                size="sm"
+                variant={r.sound ? "default" : "outline"}
+                title={r.sound ? "قطع آهنگ ملایم" : "پخش آهنگ ملایم"}
+                onClick={() => signal.mutate({ id: r.id, sound: !r.sound })}
+              >
+                {r.sound ? <VolumeX className="size-3.5" /> : <Volume2 className="size-3.5" />}
+              </Button>
+              {(r.status === "violation" || r.status === "nofw") && (
+                <Button size="sm" variant="outline" onClick={() => clear.mutate(r.id)}>بستن قرمز</Button>
+              )}
+            </div>
+          );
+        },
       }),
     ],
     [s.now_ms],
@@ -255,6 +292,10 @@ function Students({ s, onOpen }: { s: Snapshot; onOpen: (id: string) => void }) 
 
 function Alerts({ s, onOpen }: { s: Snapshot; onOpen: (id: string) => void }) {
   const clear = useMutation({ mutationFn: (id: string) => invoke("clear_overlay", { student: id }) });
+  const signal = useMutation({
+    mutationFn: (v: { id: string; notify?: string; blueBorder?: boolean; sound?: boolean }) =>
+      invoke("signal_student", { student: v.id, notify: v.notify ?? null, blueBorder: v.blueBorder ?? null, sound: v.sound ?? null }),
+  });
   const grant = useMutation({ mutationFn: (id: string) => invoke("grant_offline", { student: id, allow: true }) });
   return (
     <Card>

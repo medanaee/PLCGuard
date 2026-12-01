@@ -1,8 +1,8 @@
 import { useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useMutation, useQuery } from "@tanstack/react-query";
-import { ArrowRight } from "lucide-react";
-import { Badge, Button, Card, CardContent, CardHeader, CardTitle, cn } from "@plcguard/ui";
+import { ArrowRight, Bell, Monitor, Volume2, VolumeX } from "lucide-react";
+import { Badge, Button, Card, CardContent, CardHeader, CardTitle, Input, cn } from "@plcguard/ui";
 import type { EventView, StudentDetail } from "./store";
 
 const KIND: Record<string, { label: string; tone: "danger" | "warn" | "neutral" | "info" }> = {
@@ -17,6 +17,7 @@ const KIND: Record<string, { label: string; tone: "danger" | "warn" | "neutral" 
   offline_request: { label: "درخواست آفلاین", tone: "warn" },
   offline_log: { label: "لاگ آفلاین", tone: "info" },
   netchange: { label: "تغییر شبکه", tone: "warn" },
+  ta_notify: { label: "پیام TA", tone: "info" },
 };
 
 const clock = (ms: number) => new Date(ms).toLocaleTimeString("fa-IR", { hour12: false });
@@ -86,8 +87,25 @@ function absences(d: StudentDetail): [number, number][] {
 
 export function StudentPage({ id, onBack }: { id: string; onBack: () => void }) {
   const [msg, setMsg] = useState<string | null>(null);
+  const [notifyText, setNotifyText] = useState("");
   const q = useQuery({ queryKey: ["detail", id], queryFn: () => invoke<StudentDetail>("student_detail", { student: id }), refetchInterval: 4000 });
   const clear = useMutation({ mutationFn: () => invoke("clear_overlay", { student: id }) });
+  const signal = useMutation({
+    mutationFn: (v: { notify?: string; blueBorder?: boolean; sound?: boolean }) =>
+      invoke("signal_student", { student: id, notify: v.notify ?? null, blueBorder: v.blueBorder ?? null, sound: v.sound ?? null }),
+    onSuccess: (_, v) => {
+      if (v.notify) {
+        setNotifyText("");
+        setMsg("نوتیفیکیشن برای دانشجو ارسال شد");
+      } else if (v.blueBorder !== undefined) {
+        setMsg(v.blueBorder ? "حاشیه‌ی آبی روی صفحه‌ی دانشجو فعال شد" : "حاشیه‌ی آبی بسته شد");
+      } else if (v.sound !== undefined) {
+        setMsg(v.sound ? "آهنگ ملایم روی لپ‌تاپ دانشجو پخش شد" : "پخش آهنگ قطع شد");
+      }
+      q.refetch();
+    },
+    onError: (e) => setMsg(String(e)),
+  });
   const grant = useMutation({
     mutationFn: (allow: boolean) => invoke("grant_offline", { student: id, allow }),
     onSuccess: (_, allow) => setMsg(allow ? "حالت آفلاین تأیید شد" : "حالت آفلاین لغو شد"),
@@ -153,6 +171,49 @@ export function StudentPage({ id, onBack }: { id: string; onBack: () => void }) 
               </Card>
             ))}
           </div>
+
+          <Card>
+            <CardHeader>
+              <CardTitle>ارسال نوتیف و سیگنال به دانشجو</CardTitle>
+              <div className="flex gap-1.5">
+                {d.blue_border && <Badge tone="info">حاشیه آبی روشن</Badge>}
+                {d.sound && <Badge tone="warn">آهنگ در حال پخش</Badge>}
+              </div>
+            </CardHeader>
+            <CardContent className="space-y-2.5 text-xs">
+              <div className="flex flex-wrap gap-2">
+                <Input
+                  className="min-w-48 flex-1"
+                  placeholder="متن نوتیفیکیشن برای این دانشجو…"
+                  value={notifyText}
+                  onChange={(e) => setNotifyText(e.target.value)}
+                  onKeyDown={(e) => e.key === "Enter" && notifyText.trim() && signal.mutate({ notify: notifyText.trim() })}
+                />
+                <Button size="sm" disabled={!notifyText.trim() || signal.isPending} onClick={() => signal.mutate({ notify: notifyText.trim() })}>
+                  <Bell className="size-3.5" /> ارسال نوتیف
+                </Button>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  size="sm"
+                  variant={d.blue_border ? "default" : "outline"}
+                  disabled={signal.isPending}
+                  onClick={() => signal.mutate({ blueBorder: !d.blue_border })}
+                >
+                  <Monitor className="size-3.5" /> {d.blue_border ? "بستن حاشیه آبی" : "آبی کردن کنار صفحه"}
+                </Button>
+                <Button
+                  size="sm"
+                  variant={d.sound ? "default" : "outline"}
+                  disabled={signal.isPending}
+                  onClick={() => signal.mutate({ sound: !d.sound })}
+                >
+                  {d.sound ? <VolumeX className="size-3.5" /> : <Volume2 className="size-3.5" />}
+                  {d.sound ? "قطع آهنگ ملایم" : "پخش آهنگ ملایم"}
+                </Button>
+              </div>
+            </CardContent>
+          </Card>
 
           <Card>
             <CardHeader>

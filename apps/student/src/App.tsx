@@ -715,8 +715,68 @@ function Status({ s }: { s: UiState }) {
   );
 }
 
+/** Soft, mellow continuous ambient melody (warm lo-fi major-7th chimes) while TA has `sound` enabled. */
+function useMellowSound(active: boolean) {
+  useEffect(() => {
+    if (!active) return;
+    let ctx: AudioContext | null = null;
+    let master: GainNode | null = null;
+    let timer: ReturnType<typeof setInterval> | null = null;
+    try {
+      ctx = new AudioContext();
+      master = ctx.createGain();
+      master.gain.value = 0.06;
+      const filter = ctx.createBiquadFilter();
+      filter.type = "lowpass";
+      filter.frequency.value = 950;
+      master.connect(filter).connect(ctx.destination);
+
+      // Gentle pentatonic / Cmaj9 chord progression frequencies (Hz)
+      const chords = [
+        [261.63, 329.63, 392.0, 493.88], // Cmaj7
+        [220.0, 261.63, 329.63, 392.0],  // Am7
+        [174.61, 220.0, 261.63, 329.63], // Fmaj7
+        [196.0, 246.94, 293.66, 392.0],  // G6
+      ];
+      let step = 0;
+
+      const playPhrase = () => {
+        if (!ctx || !master) return;
+        if (ctx.state === "suspended") ctx.resume().catch(() => {});
+        const now = ctx.currentTime;
+        const chord = chords[step % chords.length];
+        step += 1;
+        chord.forEach((freq, idx) => {
+          if (!ctx || !master) return;
+          const osc = ctx.createOscillator();
+          const g = ctx.createGain();
+          osc.type = "sine";
+          osc.frequency.setValueAtTime(freq, now + idx * 0.22);
+          g.gain.setValueAtTime(0.0001, now + idx * 0.22);
+          g.gain.linearRampToValueAtTime(0.32, now + idx * 0.22 + 0.35);
+          g.gain.exponentialRampToValueAtTime(0.0001, now + idx * 0.22 + 2.6);
+          osc.connect(g).connect(master);
+          osc.start(now + idx * 0.22);
+          osc.stop(now + idx * 0.22 + 2.7);
+        });
+      };
+
+      playPhrase();
+      timer = setInterval(playPhrase, 3000);
+    } catch {}
+    return () => {
+      if (timer) clearInterval(timer);
+      try {
+        if (master && ctx) master.gain.setTargetAtTime(0.0001, ctx.currentTime, 0.08);
+        setTimeout(() => ctx?.close().catch(() => {}), 250);
+      } catch {}
+    };
+  }, [active]);
+}
+
 function Shell() {
   const { started, state, setState, setStarted, setLoginError } = useStore();
+  useMellowSound(Boolean(started && state && !state.finished && state.sound));
   useEffect(() => {
     invoke<UiState | null>("get_state").then((s) => {
       if (s) {
