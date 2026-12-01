@@ -563,13 +563,22 @@ async fn hwid_locks_student_to_laptop_for_exam_only() {
         .unwrap()
     };
 
-    // 1. Before exam starts (Pending): student can change laptop freely; latest login wins.
+    // 1. Before exam starts (Pending): simultaneous second laptop with same student ID is rejected!
     let a1 = make("810101234", "laptop-A", "1");
     wait_for("a1 accepted", || a1.state().accepted).await;
+
+    let dup_before = make("810101234", "laptop-B", "1b");
+    wait_for("simultaneous laptop-B rejected even before start", || dup_before.state().reject_reason.is_some()).await;
+    assert!(!dup_before.state().accepted);
+    assert!(dup_before.state().reject_reason.unwrap().contains("هم‌اکنون"));
+    dup_before.stop().await;
+
+    // Once laptop-A disconnects before start, laptop-B CAN take over (HWID lock only starts on start_exam).
     a1.stop().await;
+    sleep(Duration::from_millis(500)).await;
 
     let a2 = make("810101234", "laptop-B", "2");
-    wait_for("a2 accepted before start", || a2.state().accepted).await;
+    wait_for("a2 accepted before start after a1 left", || a2.state().accepted).await;
 
     // 2. Exam starts -> 810101234 is now locked to laptop-B (the latest laptop before start).
     central.start_exam().unwrap();

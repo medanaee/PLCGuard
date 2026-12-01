@@ -136,6 +136,7 @@ struct Shared {
     fw_rules: Mutex<fw::Rules>,
     fw_since: Mutex<Option<Instant>>,
     spec_notify: tokio::sync::Notify,
+    stop_notify: tokio::sync::Notify,
     allowed: Arc<Mutex<monitor::AllowedIps>>,
     offline_active: AtomicBool,
     offline_log: Mutex<offline::Log>,
@@ -357,6 +358,7 @@ impl StudentEngine {
             fw_rules: Mutex::new(fw::Rules::default()),
             fw_since: Mutex::new(None),
             spec_notify: tokio::sync::Notify::new(),
+            stop_notify: tokio::sync::Notify::new(),
             allowed: Arc::new(Mutex::new(monitor::AllowedIps::default())),
             offline_active: AtomicBool::new(false),
             offline_log: Mutex::new(offline::Log::default()),
@@ -473,6 +475,7 @@ impl StudentEngine {
             self.sh.send(StudentMsg::AppClosing, true);
             sleep(Duration::from_millis(400)).await;
         }
+        self.sh.stop_notify.notify_waiters();
         for h in self.tasks.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
             h.abort();
         }
@@ -646,6 +649,7 @@ async fn connect_once(sh: &Arc<Shared>, addr: &str) -> Result<(), Box<dyn std::e
 
     let result = loop {
         tokio::select! {
+            _ = sh.stop_notify.notified() => break bail("بسته شد"),
             f = frx.recv() => match f {
                 None => break bail("اتصال قطع شد"),
                 Some(Frame::Auth(a)) => sh.handle_auth(a),
