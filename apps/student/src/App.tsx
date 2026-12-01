@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { QueryClient, QueryClientProvider, useMutation, useQuery } from "@tanstack/react-query";
 import { Badge, Button, Card, CardContent, CardHeader, CardTitle, Input, Label, cn } from "@plcguard/ui";
-import { Download, Lock, ShieldAlert, ShieldCheck, Trash2, Upload, Wifi, WifiOff, XCircle } from "lucide-react";
+import { ArrowRight, Download, Lock, ShieldAlert, ShieldCheck, Trash2, Upload, Wifi, WifiOff, XCircle } from "lucide-react";
 import { useStore, type UiState } from "./store";
 
 const qc = new QueryClient();
@@ -203,13 +203,17 @@ function Setup() {
   const os = found.data?.os;
   const [room, setRoom] = useState(() => localStorage.getItem("room") ?? "");
   const [sid, setSid] = useState(() => localStorage.getItem("sid") ?? "");
+  const [sidConfirm, setSidConfirm] = useState("");
   const [manual, setManual] = useState("");
   const [err, setErr] = useState<string | null>(null);
-  const setStarted = useStore((s) => s.setStarted);
+  const { setStarted, loginError, setLoginError } = useStore();
 
   const start = useMutation({
-    mutationFn: () =>
-      invoke("start_session", { roomCode: room.trim(), studentId: sid.trim(), manual: manual.split(/[\s,]+/).filter(Boolean) }),
+    mutationFn: () => {
+      setErr(null);
+      setLoginError(null);
+      return invoke("start_session", { roomCode: room.trim(), studentId: sid.trim(), manual: manual.split(/[\s,]+/).filter(Boolean) });
+    },
     onSuccess: () => {
       localStorage.setItem("room", room.trim());
       localStorage.setItem("sid", sid.trim());
@@ -217,8 +221,10 @@ function Setup() {
     },
     onError: (e) => setErr(String(e)),
   });
+  const sidMatch = sid.trim() === sidConfirm.trim();
   const clean = !vmGuest && vpnItems.length === 0 && aiItems.length === 0 && vmItems.length === 0;
-  const valid = ID_RE.test(sid.trim()) && room.trim().replace(/-/g, "").length >= 8 && clean;
+  const valid = ID_RE.test(sid.trim()) && sidMatch && room.trim().replace(/-/g, "").length >= 8 && clean;
+  const shownErr = err ?? loginError;
 
   return (
     <div className="space-y-3">
@@ -238,11 +244,26 @@ function Setup() {
             <Label>شماره دانشجویی</Label>
             <Input className="num text-center" dir="ltr" placeholder="81XXXXXXX" maxLength={9} value={sid} onChange={(e) => setSid(e.target.value.replace(/\D/g, ""))} />
           </div>
+          <div>
+            <Label>تکرار شماره دانشجویی (برای اطمینان دوباره تایپ کنید)</Label>
+            <Input
+              className="num text-center"
+              dir="ltr"
+              placeholder="81XXXXXXX"
+              maxLength={9}
+              value={sidConfirm}
+              onPaste={(e) => e.preventDefault()}
+              onChange={(e) => setSidConfirm(e.target.value.replace(/\D/g, ""))}
+            />
+            {sidConfirm.length > 0 && !sidMatch && (
+              <p className="mt-1 text-xs text-danger">شماره دانشجویی و تکرار آن یکسان نیست</p>
+            )}
+          </div>
           <details className="text-xs text-muted-foreground">
             <summary className="cursor-pointer">آدرس دستی TA (اگر خودکار پیدا نشد)</summary>
             <Input className="num mt-2" dir="ltr" placeholder="192.168.1.20:47820" value={manual} onChange={(e) => setManual(e.target.value)} />
           </details>
-          {err && <p className="text-xs text-danger">{err}</p>}
+          {shownErr && <p className="rounded bg-danger/10 p-2 text-xs font-medium text-danger">{shownErr}</p>}
           <Button className="w-full" size="lg" disabled={!valid || start.isPending} onClick={() => start.mutate()}>
             شروع
           </Button>
@@ -577,9 +598,28 @@ function FilesCards({ s }: { s: UiState }) {
 
 function Status({ s }: { s: UiState }) {
   const online = s.tas.some((t) => t.connected);
+  const { setStarted, setState } = useStore();
+  const [leaving, setLeaving] = useState(false);
+  const canGoBack = s.phase === "waiting" || s.phase === "pending";
+
+  const goBack = async () => {
+    setLeaving(true);
+    try {
+      await invoke("leave_session");
+      setStarted(false);
+      setState(null);
+    } catch {}
+    setLeaving(false);
+  };
+
   return (
     <div className="space-y-3">
       <Notices vpn={s.vpn ?? []} ai={s.ai ?? []} vm={s.vm ?? []} />
+      {canGoBack && (
+        <Button variant="outline" size="sm" className="w-full" disabled={leaving} onClick={goBack}>
+          <ArrowRight className="size-4" /> {leaving ? "در حال بازگشت…" : "بازگشت و تغییر شماره دانشجویی / اتاق"}
+        </Button>
+      )}
       <Card>
         <CardHeader>
           <CardTitle>{s.exam_name || "آزمون"}</CardTitle>
@@ -647,7 +687,7 @@ function Status({ s }: { s: UiState }) {
 }
 
 function Shell() {
-  const { started, state, setState, setStarted } = useStore();
+  const { started, state, setState, setStarted, setLoginError } = useStore();
   useEffect(() => {
     invoke<UiState | null>("get_state").then((s) => {
       if (s) {
@@ -655,7 +695,20 @@ function Shell() {
         setState(s);
       }
     });
-    const un = listen<UiState>("student-state", (e) => setState(e.payload));
+    const un = listen<UiState>("student-state", (e) => {
+      const s = e.payload;
+      // If the TA rejected this login (e.g. HWID locked, not in roster, wrong Wi-Fi),
+      // stay on / return immediately to the Login screen and show the reason there.
+      if (!s.accepted && s.reject_reason) {
+        const reason = s.reject_reason;
+        invoke("leave_session").catch(() => {});
+        setLoginError(reason);
+        setStarted(false);
+        setState(null);
+        return;
+      }
+      setState(s);
+    });
     return () => {
       un.then((f) => f());
     };

@@ -103,6 +103,22 @@ fn get_state(st: State<'_, App>) -> Option<UiState> {
     st.engine.lock().unwrap().as_ref().map(|e| e.state())
 }
 
+/// Leaves the current session (allowed before the exam starts, or when rejected) so the student can edit login info.
+#[tauri::command]
+async fn leave_session(app: AppHandle, st: State<'_, App>) -> Result<(), String> {
+    let eng = st.engine.lock().unwrap().clone();
+    if let Some(e) = eng {
+        let s = e.state();
+        if s.accepted && (s.phase == "running" || s.phase == "paused") {
+            return Err("پس از شروع آزمون امکان بازگشت وجود ندارد".into());
+        }
+        *st.engine.lock().unwrap() = None;
+        e.stop().await;
+    }
+    sync_overlay(&app, false);
+    Ok(())
+}
+
 
 #[derive(serde::Serialize)]
 struct Findings {
@@ -344,7 +360,7 @@ fn main() {
     }
     tauri::Builder::default()
         .manage(App::default())
-        .invoke_handler(tauri::generate_handler![start_session, get_state, relaunch_elevated, vpn_status, close_unauthorized, enable_firewall, run_selftest, request_offline, start_offline, finish_offline, stage_file_chunk, download_file, upload_file, delete_upload, refresh_my_uploads])
+        .invoke_handler(tauri::generate_handler![start_session, leave_session, get_state, relaunch_elevated, vpn_status, close_unauthorized, enable_firewall, run_selftest, request_offline, start_offline, finish_offline, stage_file_chunk, download_file, upload_file, delete_upload, refresh_my_uploads])
         .on_window_event(|window, event| {
             if window.label() != "main" {
                 return;

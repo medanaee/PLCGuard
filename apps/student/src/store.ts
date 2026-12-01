@@ -41,12 +41,16 @@ export interface UiState {
 interface Store {
   started: boolean;
   state: UiState | null;
+  loginError: string | null;
   setStarted: (v: boolean) => void;
-  setState: (s: UiState) => void;
+  setState: (s: UiState | null) => void;
+  setLoginError: (e: string | null) => void;
 }
 export const useStore = create<Store>((set) => ({
   started: false,
   state: null,
+  loginError: null,
   setStarted: (started) => set({ started }),
   setState: (state) => set({ state }),
+  setLoginError: (loginError) => set({ loginError }),
 }));
