@@ -22,7 +22,8 @@ impl Store {
              CREATE INDEX IF NOT EXISTS ev_student ON events(student_id);
              CREATE TABLE IF NOT EXISTS library(
                list TEXT NOT NULL, value TEXT NOT NULL, present INTEGER NOT NULL, ts INTEGER NOT NULL,
-               PRIMARY KEY(list, value));",
+               PRIMARY KEY(list, value));
+             CREATE TABLE IF NOT EXISTS prefs(k TEXT PRIMARY KEY, v TEXT NOT NULL);",
         )?;
         Ok(Store { conn })
     }
@@ -32,6 +33,12 @@ impl Store {
     }
     pub fn kv_set(&self, k: &str, v: &str) {
         let _ = self.conn.execute("INSERT INTO kv(k,v) VALUES(?1,?2) ON CONFLICT(k) DO UPDATE SET v=excluded.v", params![k, v]);
+    }
+    pub fn pref_get(&self, k: &str) -> Option<String> {
+        self.conn.query_row("SELECT v FROM prefs WHERE k=?1", [k], |r| r.get(0)).optional().ok().flatten()
+    }
+    pub fn pref_set(&self, k: &str, v: &str) {
+        let _ = self.conn.execute("INSERT INTO prefs(k,v) VALUES(?1,?2) ON CONFLICT(k) DO UPDATE SET v=excluded.v", params![k, v]);
     }
     pub fn kv_clear(&self) {
         let _ = self.conn.execute_batch("DELETE FROM kv; DELETE FROM events;");

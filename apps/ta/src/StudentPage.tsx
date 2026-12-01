@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { ArrowRight, Bell, Download, Monitor, Upload, Volume2, VolumeX } from "lucide-react";
@@ -126,7 +126,8 @@ export function StudentPage({ id, onBack }: { id: string; onBack: () => void }) 
     onSuccess: ([n, p]) => setMsg(`${n} فایل این دانشجو در زیپ ذخیره شد: ${p}`),
     onError: (e) => setMsg(String(e)),
   });
-  const studentFiles = useStore((st) => st.snap?.uploaded_files.filter((u) => u.student_id === id) ?? []);
+  const allUploads = useStore((st) => st.snap?.uploaded_files);
+  const studentFiles = useMemo(() => (allUploads ?? []).filter((u) => u.student_id === id), [allUploads, id]);
   const fmtSize = (n: number) => (n < 1024 ? `${n} B` : n < 1024 * 1024 ? `${(n / 1024).toFixed(1)} KB` : `${(n / (1024 * 1024)).toFixed(2)} MB`);
 
   const d = q.data;

@@ -31,21 +31,22 @@ impl TaEngine {
         self.inn.persist_exam(&ex);
         *self.inn.exam.lock().unwrap_or_else(|e| e.into_inner()) = Some(ex.clone());
         let b = Lists::builtin();
+        let dp = self.default_params();
         let spec = ExamSpec {
             exam_id: ex.exam_id.clone(),
             name: name.into(),
             allowlist,
             ignore_procs: vec![],
-            heartbeat_s: 3,
-            silence_warn_s: 10, // online up to here
-            grace_s: 15,        // red from here on
+            heartbeat_s: dp.heartbeat_s,
+            silence_warn_s: dp.silence_warn_s,
+            grace_s: dp.grace_s,
             browser_procs: b.browsers,
             blocked_domains: vec![],
             vpn_procs: b.vpn,
             infra_domains: vec![],
             ai_procs: b.ai,
             vm_procs: default_vm_procs(),
-            presence_tolerance_s: default_presence_tolerance(),
+            presence_tolerance_s: dp.presence_tolerance_s,
             required_ssid: plcguard_student_engine::netwatch::current_ssid(),
             required_bssid: None,
             version: 1,
@@ -58,7 +59,7 @@ impl TaEngine {
                 version: 1,
                 files_visible: false,
                 uploads_open: false,
-                max_upload_mb: crate::files::DEFAULT_MAX_UPLOAD_MB,
+                max_upload_mb: dp.max_upload_mb,
                 files: vec![],
             },
         );
@@ -131,6 +132,29 @@ impl TaEngine {
         let st = self.inn.store.lock().unwrap_or_else(|e| e.into_inner());
         st.lib_seed(&Lists::builtin());
         st.lib_lists().allowlist
+    }
+
+    /// Saved default timing & upload limits for new exams (survives `reset_exam`).
+    pub fn default_params(&self) -> DefaultParams {
+        let st = self.inn.store.lock().unwrap_or_else(|e| e.into_inner());
+        st.pref_get("default_params")
+            .and_then(|s| serde_json::from_str::<DefaultParams>(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_default_params(&self, p: DefaultParams) -> DefaultParams {
+        let warn = p.silence_warn_s.clamp(5, 600);
+        let clean = DefaultParams {
+            heartbeat_s: p.heartbeat_s.clamp(1, 60),
+            silence_warn_s: warn,
+            grace_s: p.grace_s.max(warn + 5).min(1200),
+            presence_tolerance_s: p.presence_tolerance_s.min(600),
+            max_upload_mb: p.max_upload_mb.clamp(1, 500),
+        };
+        if let Ok(json) = serde_json::to_string(&clean) {
+            self.inn.store.lock().unwrap_or_else(|e| e.into_inner()).pref_set("default_params", &json);
+        }
+        clean
     }
 
     /// Saves `list` as the default allowed sites: additions and removals are shared with the other TAs.
@@ -302,6 +326,27 @@ impl TaEngine {
                 None => "unknown",
             }
             .into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
+pub struct DefaultParams {
+    pub heartbeat_s: u32,
+    pub silence_warn_s: u32,
+    pub grace_s: u32,
+    pub presence_tolerance_s: u32,
+    pub max_upload_mb: u32,
+}
+
+impl Default for DefaultParams {
+    fn default() -> Self {
+        DefaultParams {
+            heartbeat_s: 3,
+            silence_warn_s: 10,
+            grace_s: 15,
+            presence_tolerance_s: default_presence_tolerance(),
+            max_upload_mb: crate::files::DEFAULT_MAX_UPLOAD_MB,
         }
     }
 }

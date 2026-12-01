@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use store::Store;
-pub use extras::{EventView, StudentDetail};
+pub use extras::{DefaultParams, EventView, StudentDetail};
 use tokio::sync::{broadcast, oneshot};
 
 pub type Sink = Arc<dyn Fn(Snapshot) + Send + Sync>;

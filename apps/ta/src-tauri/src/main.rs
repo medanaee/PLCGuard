@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use plcguard_ta_engine::{Snapshot, StudentDetail, TaConfig, TaEngine};
+use plcguard_ta_engine::{DefaultParams, Snapshot, StudentDetail, TaConfig, TaEngine};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -28,6 +28,16 @@ fn default_allowlist(st: State<'_, App>) -> Vec<String> {
 #[tauri::command]
 fn save_default_allowlist(st: State<'_, App>, list: Vec<String>) -> usize {
     st.eng.save_default_allowlist(list)
+}
+
+#[tauri::command]
+fn default_params(st: State<'_, App>) -> DefaultParams {
+    st.eng.default_params()
+}
+
+#[tauri::command]
+fn save_default_params(st: State<'_, App>, params: DefaultParams) -> DefaultParams {
+    st.eng.save_default_params(params)
 }
 
 #[tauri::command]
@@ -260,7 +270,7 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            get_snapshot, default_allowlist, save_default_allowlist, student_detail, signal_student, grant_offline, save_offline_log, create_exam, join_exam, decide_join, update_spec, refresh_required_bssid, set_roster, start_exam, pause_exam, resume_exam, end_exam, clear_overlay, add_peer, reset_exam, save_export,
+            get_snapshot, default_allowlist, save_default_allowlist, default_params, save_default_params, student_detail, signal_student, grant_offline, save_offline_log, create_exam, join_exam, decide_join, update_spec, refresh_required_bssid, set_roster, start_exam, pause_exam, resume_exam, end_exam, clear_overlay, add_peer, reset_exam, save_export,
             stage_file_chunk, add_shared_file, remove_shared_file, set_files_visible, set_uploads_open, set_max_upload_mb, export_upload, export_all_uploads, export_student_uploads_zip, export_all_data_zip, export_reports_zip
         ])
         .run(tauri::generate_context!())
