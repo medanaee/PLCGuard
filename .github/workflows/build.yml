@@ -11,23 +11,44 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  plan:
+    name: Select build targets
+    if: contains(github.event.head_commit.message, '[build')
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.pick.outputs.should_build }}
+      matrix: ${{ steps.pick.outputs.matrix }}
+    steps:
+      - id: pick
+        env:
+          MSG: ${{ github.event.head_commit.message }}
+        run: |
+          node -e '
+            const msg = (process.env.MSG || "").toLowerCase();
+            const all = msg.includes("[build]");
+            const targets = [];
+            if (all || msg.includes("[build windows]")) {
+              targets.push({ os: "windows-latest", platform: "windows-x64", target: "x86_64-pc-windows-msvc" });
+            }
+            if (all || msg.includes("[build linux]")) {
+              targets.push({ os: "ubuntu-22.04", platform: "linux-x64", target: "x86_64-unknown-linux-gnu" });
+            }
+            if (all || msg.includes("[build macos]")) {
+              targets.push({ os: "macos-15", platform: "macos-arm64", target: "aarch64-apple-darwin" });
+            }
+            const fs = require("fs");
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `should_build=${targets.length > 0}\n`);
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `matrix=${JSON.stringify({ include: targets })}\n`);
+          '
+
   build:
     name: Build ${{ matrix.platform }}
-    if: contains(github.event.head_commit.message, '[build]')
+    needs: plan
+    if: needs.plan.outputs.should_build == 'true'
     timeout-minutes: 90
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            platform: windows-x64
-            target: x86_64-pc-windows-msvc
-          - os: ubuntu-22.04
-            platform: linux-x64
-            target: x86_64-unknown-linux-gnu
-          - os: macos-15
-            platform: macos-arm64
-            target: aarch64-apple-darwin
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
     env:
       CARGO_TERM_COLOR: always
@@ -75,8 +96,8 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: build
-    if: contains(github.event.head_commit.message, '[build]')
+    needs: [plan, build]
+    if: needs.plan.outputs.should_build == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -99,5 +120,5 @@ jobs:
               --repo "${{ github.repository }}" \
               --target "$GITHUB_SHA" \
               --title "PLCGuard ($TAG)" \
-              --notes "Cross-platform Student & TA installers for commit \`${GITHUB_SHA::7}\`."
+              --notes "Installers for commit \`${GITHUB_SHA::7}\`."
           fi
