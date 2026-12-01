@@ -75,7 +75,7 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
       - name: Test engines
-        run: cargo test --locked --workspace --exclude plcguard-student --exclude plcguard-ta
+        run: cargo test --locked --workspace --exclude plcguard-student --exclude plcguard-ta -- --test-threads=4
       - name: Build Student installers
         run: pnpm --filter @plcguard/student tauri build --target ${{ matrix.target }} -- --locked
       - name: Build TA installers
