@@ -302,6 +302,44 @@ impl TaEngine {
         Ok((count, out_path.to_string_lossy().into_owned()))
     }
 
+    /// Exports one student's reports (`report.txt`, `report.html`, `events.csv`, `offline-log.csv`)
+    /// and optionally their decrypted uploaded files (`Uploads/...`) into a ZIP.
+    pub fn export_student_zip(&self, student_id: &str, out_path: &Path, include_uploads: bool) -> Result<String, String> {
+        let snap = self.snapshot();
+        let row = snap
+            .students
+            .iter()
+            .find(|r| r.id == student_id)
+            .ok_or_else(|| "دانشجو پیدا نشد".to_string())?;
+        let dir = folder_name(&row.id, &row.name);
+        let stu_uploads: Vec<_> = snap.uploaded_files.iter().filter(|u| u.student_id == row.id).collect();
+        let up_names: Vec<String> = stu_uploads.iter().map(|u| u.name.clone()).collect();
+        let detail = self.student_detail(&row.id);
+
+        let mut zip = ZipWriter::new();
+        zip.add_file(&format!("{dir}/report.txt"), render_report_txt(&snap.exam_name, row, &detail, &up_names).as_bytes());
+        zip.add_file(&format!("{dir}/report.html"), render_report_html(&snap.exam_name, row, &detail, &up_names).as_bytes());
+        zip.add_file(&format!("{dir}/events.csv"), student_events_csv(&detail).as_bytes());
+        if detail.has_offline_log {
+            if let Ok(csv) = self.offline_log_csv(&row.id) {
+                zip.add_file(&format!("{dir}/offline-log.csv"), csv.as_bytes());
+            }
+        }
+        if include_uploads {
+            for u in stu_uploads {
+                if let Ok((meta, plain)) = self.decrypt_upload_bytes(&u.id) {
+                    let fname = crate::files::sanitize_name(&meta.name);
+                    zip.add_file(&format!("{dir}/Uploads/{fname}"), &plain);
+                }
+            }
+        }
+        if let Some(p) = out_path.parent() {
+            std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(out_path, zip.finish()).map_err(|e| format!("ذخیره فایل ZIP ناموفق بود: {e}"))?;
+        Ok(out_path.to_string_lossy().into_owned())
+    }
+
     fn build_export_zip(&self, out_path: &Path, include_reports: bool, include_uploads: bool) -> Result<String, String> {
         let snap = self.snapshot();
         let mut zip = ZipWriter::new();

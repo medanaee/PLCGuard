@@ -126,6 +126,16 @@ export function StudentPage({ id, onBack }: { id: string; onBack: () => void }) 
     onSuccess: ([n, p]) => setMsg(`${n} فایل این دانشجو در زیپ ذخیره شد: ${p}`),
     onError: (e) => setMsg(String(e)),
   });
+  const exportReport = useMutation({
+    mutationFn: () => invoke<string>("export_student_report_zip", { studentId: id }),
+    onSuccess: (p) => setMsg(`گزارش این دانشجو ذخیره شد: ${p}`),
+    onError: (e) => setMsg(String(e)),
+  });
+  const exportStudentAll = useMutation({
+    mutationFn: () => invoke<string>("export_student_all_zip", { studentId: id }),
+    onSuccess: (p) => setMsg(`گزارش و فایل‌های این دانشجو ذخیره شد: ${p}`),
+    onError: (e) => setMsg(String(e)),
+  });
   const allUploads = useStore((st) => st.snap?.uploaded_files);
   const studentFiles = useMemo(() => (allUploads ?? []).filter((u) => u.student_id === id), [allUploads, id]);
   const fmtSize = (n: number) => (n < 1024 ? `${n} B` : n < 1024 * 1024 ? `${(n / 1024).toFixed(1)} KB` : `${(n / (1024 * 1024)).toFixed(2)} MB`);
@@ -161,11 +171,23 @@ export function StudentPage({ id, onBack }: { id: string; onBack: () => void }) 
         </div>
         {d && <Badge tone={d.firewall === "on" ? "ok" : d.firewall === "off" ? "danger" : "neutral"}>فایروال: {d.firewall === "on" ? "فعال" : d.firewall === "off" ? "خاموش" : "نامشخص"}</Badge>}
         {d && d.selftest !== "unknown" && <Badge tone={d.selftest === "ok" ? "ok" : "danger"}>تست فایروال: {d.selftest === "ok" ? "موفق" : "ناموفق"}</Badge>}
-        <Button size="sm" variant="outline" className="mr-auto" onClick={() => clear.mutate()}>بستن قرمز</Button>
+        <div className="mr-auto flex flex-wrap gap-1.5">
+          <Button size="sm" variant="outline" disabled={exportReport.isPending} onClick={() => exportReport.mutate()}>
+            <Download className="size-3.5" /> دانلود گزارش
+          </Button>
+          <Button size="sm" disabled={exportStudentAll.isPending} onClick={() => exportStudentAll.mutate()}>
+            <Download className="size-3.5" /> دانلود همه (گزارش + فایل)
+          </Button>
+          <Button size="sm" variant="outline" onClick={() => clear.mutate()}>بستن قرمز</Button>
+        </div>
       </div>
 
       {!d && <p className="text-muted-foreground">در حال بارگذاری…</p>}
-      {msg && <p className="num rounded-md border bg-card p-2 text-xs">{msg}</p>}
+      {msg && (
+        <div className="rounded-md border border-ok/40 bg-ok/10 p-2.5 text-xs select-all break-all" dir="auto">
+          {msg}
+        </div>
+      )}
 
       {d && (
         <>

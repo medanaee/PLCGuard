@@ -237,6 +237,18 @@ fn export_student_uploads_zip(app: AppHandle, st: State<'_, App>, student_id: St
 }
 
 #[tauri::command]
+fn export_student_report_zip(app: AppHandle, st: State<'_, App>, student_id: String) -> Result<String, String> {
+    let path = resolve_export_dir(&app).join(format!("report-{}-{}.zip", student_id, now_secs()));
+    st.eng.export_student_zip(&student_id, &path, false)
+}
+
+#[tauri::command]
+fn export_student_all_zip(app: AppHandle, st: State<'_, App>, student_id: String) -> Result<String, String> {
+    let path = resolve_export_dir(&app).join(format!("student-full-{}-{}.zip", student_id, now_secs()));
+    st.eng.export_student_zip(&student_id, &path, true)
+}
+
+#[tauri::command]
 fn export_all_data_zip(app: AppHandle, st: State<'_, App>) -> Result<String, String> {
     let path = resolve_export_dir(&app).join(format!("exam-full-{}.zip", now_secs()));
     st.eng.export_all_data_zip(&path)
@@ -286,7 +298,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             get_snapshot, default_allowlist, save_default_allowlist, default_params, save_default_params, saved_rosters, save_roster_preset, delete_roster_preset, student_detail, signal_student, grant_offline, save_offline_log, create_exam, join_exam, decide_join, update_spec, refresh_required_bssid, set_roster, start_exam, pause_exam, resume_exam, end_exam, clear_overlay, add_peer, reset_exam, save_export,
-            stage_file_chunk, add_shared_file, remove_shared_file, set_files_visible, set_uploads_open, set_max_upload_mb, export_upload, export_all_uploads, export_student_uploads_zip, export_all_data_zip, export_reports_zip
+            stage_file_chunk, add_shared_file, remove_shared_file, set_files_visible, set_uploads_open, set_max_upload_mb, export_upload, export_all_uploads, export_student_uploads_zip, export_student_report_zip, export_student_all_zip, export_all_data_zip, export_reports_zip
         ])
         .run(tauri::generate_context!())
         .expect("error while running PLCGuard TA");

@@ -126,19 +126,36 @@ fn send_os_notification(body: &str) {
 struct OverlayPayload {
     red: bool,
     blue: bool,
+    sound: bool,
     sid: String,
     online: bool,
     notify_id: String,
     notify: Option<String>,
 }
 
-/// Show / update / hide the full-screen, click-through overlay (red/blue border, tiny top-center status pill, and TA toast).
+#[cfg(all(unix, not(target_os = "macos")))]
+fn linux_force_overlay_top_fullscreen(w: &tauri::WebviewWindow) {
+    let _ = w.set_fullscreen(true);
+    let _ = w.set_always_on_top(true);
+    let _ = w.set_visible_on_all_workspaces(true);
+    let _ = w.set_skip_taskbar(true);
+    let _ = w.set_ignore_cursor_events(true);
+    // Best-effort X11 EWMH reinforcement via wmctrl (silently ignored on Wayland or if wmctrl is absent).
+    std::thread::spawn(|| {
+        let _ = std::process::Command::new("wmctrl")
+            .args(["-r", "PLCGuardOverlay", "-b", "add,above,sticky,fullscreen,skip_taskbar,skip_pager"])
+            .status();
+    });
+}
+
+/// Show / update / hide the full-screen, click-through overlay (red/blue border, Dynamic Island status pill, and TA toast).
 fn sync_overlay(app: &AppHandle, payload: Option<OverlayPayload>) {
     let on = payload.is_some();
     let was_on = OVERLAY_ON.swap(on, Ordering::SeqCst);
     let js = payload.and_then(|p| serde_json::to_string(&serde_json::json!({
         "red": p.red,
         "blue": p.blue,
+        "sound": p.sound,
         "sid": p.sid,
         "online": p.online,
         "notifyId": p.notify_id,
@@ -155,6 +172,12 @@ fn sync_overlay(app: &AppHandle, payload: Option<OverlayPayload>) {
         }
         if let Some(w) = a.get_webview_window("overlay") {
             let _ = w.set_always_on_top(true);
+            let _ = w.set_ignore_cursor_events(true);
+            #[cfg(all(unix, not(target_os = "macos")))]
+            {
+                let _ = w.set_visible_on_all_workspaces(true);
+                let _ = w.set_fullscreen(true);
+            }
             if let Some(code) = js {
                 let _ = w.eval(&code);
             }
@@ -164,11 +187,12 @@ fn sync_overlay(app: &AppHandle, payload: Option<OverlayPayload>) {
             // Recreate if closed unexpectedly
         }
         let mut b = WebviewWindowBuilder::new(&a, "overlay", WebviewUrl::App("overlay.html".into()))
+            .title("PLCGuardOverlay")
             .transparent(true)
             .decorations(false)
             .always_on_top(true)
             .skip_taskbar(true)
-            .resizable(false)
+            .resizable(cfg!(all(unix, not(target_os = "macos"))))
             .shadow(false)
             .focused(false)
             .visible_on_all_workspaces(true);
@@ -181,13 +205,25 @@ fn sync_overlay(app: &AppHandle, payload: Option<OverlayPayload>) {
         if let Ok(w) = b.build() {
             let _ = w.set_ignore_cursor_events(true);
             let _ = w.set_always_on_top(true);
-            if let Some(code) = js {
-                let w2 = w.clone();
-                tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                    let _ = w2.eval(&code);
+            let _ = w.set_visible_on_all_workspaces(true);
+            #[cfg(all(unix, not(target_os = "macos")))]
+            linux_force_overlay_top_fullscreen(&w);
+
+            let w2 = w.clone();
+            let a2 = a.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                let w3 = w2.clone();
+                let _ = a2.run_on_main_thread(move || {
+                    let _ = w3.set_ignore_cursor_events(true);
+                    let _ = w3.set_always_on_top(true);
+                    #[cfg(all(unix, not(target_os = "macos")))]
+                    linux_force_overlay_top_fullscreen(&w3);
                 });
-            }
+                if let Some(code) = js {
+                    let _ = w2.eval(&code);
+                }
+            });
         }
     });
 }
@@ -218,13 +254,14 @@ async fn start_session(app: AppHandle, st: State<'_, App>, room_code: String, st
         if SOUND_ON.swap(sound_now, Ordering::SeqCst) != sound_now && sound_now {
             unmute_and_max_volume();
         }
-        let show_overlay = !s.finished && (s.accepted || s.overlay.is_some() || s.blue_border);
+        let show_overlay = !s.finished && (s.accepted || s.overlay.is_some() || s.blue_border || s.sound);
         if show_overlay {
             sync_overlay(
                 &a,
                 Some(OverlayPayload {
                     red: s.overlay.is_some(),
                     blue: s.blue_border,
+                    sound: s.sound,
                     sid: s.student_id.clone(),
                     online: s.tas.iter().any(|t| t.connected),
                     notify_id: s.last_notify_id.clone(),
