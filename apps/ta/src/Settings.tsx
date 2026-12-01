@@ -1,9 +1,10 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useMutation } from "@tanstack/react-query";
-import { Download } from "lucide-react";
+import { Download, Users } from "lucide-react";
 import { Button, Card, CardContent, CardHeader, CardTitle, Input, Label, Textarea } from "@plcguard/ui";
 import { useStore, type Snapshot } from "./store";
+import type { SavedRoster } from "./Defaults";
 
 const lines = (s: string) => s.split(/[\n,]+/).map((x) => x.trim()).filter(Boolean);
 
@@ -13,10 +14,17 @@ export function Settings({ s }: { s: Snapshot }) {
   const [warn, setWarn] = useState(String(s.silence_warn_s));
   const [tol, setTol] = useState(String(s.presence_tolerance_s));
   const [roster, setRoster] = useState("");
+  const [savedRosters, setSavedRosters] = useState<SavedRoster[]>([]);
   const [peer, setPeer] = useState("");
   const [msg, setMsg] = useState<string | null>(null);
   const [exportStatus, setExportStatus] = useState<{ label: string; path?: string; isError?: boolean } | null>(null);
   const central = s.is_central;
+
+  useEffect(() => {
+    if (central) {
+      invoke<SavedRoster[]>("saved_rosters").then(setSavedRosters).catch(() => {});
+    }
+  }, [central]);
 
   const spec = useMutation({
     mutationFn: () => invoke("update_spec", { allowlist: lines(allow), graceS: Number(grace) || 15, toleranceS: tol === "" ? 10 : Number(tol), warnS: Number(warn) || 10 }),
@@ -24,7 +32,7 @@ export function Settings({ s }: { s: Snapshot }) {
     onError: (e) => setMsg(String(e)),
   });
   const rost = useMutation({
-    mutationFn: () => invoke<number>("set_roster", { text: roster }),
+    mutationFn: (text?: string) => invoke<number>("set_roster", { text: text ?? roster }),
     onSuccess: (n) => setMsg(`${n} دانشجو ثبت و بین TAها همگام شد`),
     onError: (e) => setMsg(String(e)),
   });
@@ -122,8 +130,31 @@ export function Settings({ s }: { s: Snapshot }) {
         <CardContent className="space-y-2">
           {central ? (
             <>
+              {savedRosters.length > 0 && (
+                <div className="space-y-1.5 rounded-md border bg-muted/30 p-2">
+                  <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                    <Users className="size-3.5" /> ایمپورت سریع از لیست‌های پیش‌فرض:
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {savedRosters.map((r) => (
+                      <Button
+                        key={r.id}
+                        size="sm"
+                        variant="outline"
+                        disabled={s.phase === "ended" || rost.isPending}
+                        onClick={() => {
+                          setRoster(r.text);
+                          rost.mutate(r.text);
+                        }}
+                      >
+                        {r.name} <span className="num text-muted-foreground">({r.count})</span>
+                      </Button>
+                    ))}
+                  </div>
+                </div>
+              )}
               <Textarea className="num" dir="ltr" rows={7} placeholder={"810101234,علی رضایی\n810101235,سارا احمدی"} value={roster} onChange={(e) => setRoster(e.target.value)} />
-              <Button disabled={!roster.trim() || s.phase === "ended"} onClick={() => rost.mutate()}>ثبت و همگام‌سازی</Button>
+              <Button disabled={!roster.trim() || s.phase === "ended" || rost.isPending} onClick={() => rost.mutate(roster)}>ثبت و همگام‌سازی</Button>
             </>
           ) : (
             <p className="text-xs text-muted-foreground">لیست از TA مرکزی همگام می‌شود.</p>

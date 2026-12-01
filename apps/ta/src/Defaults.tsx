@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useMutation } from "@tanstack/react-query";
+import { Pencil, Trash2, Users } from "lucide-react";
 import { Button, Card, CardContent, CardHeader, CardTitle, Input, Label, Textarea } from "@plcguard/ui";
 
 const lines = (s: string) => s.split(/[\n,]+/).map((x) => x.trim()).filter(Boolean);
@@ -13,6 +14,13 @@ interface DefaultParams {
   max_upload_mb: number;
 }
 
+export interface SavedRoster {
+  id: string;
+  name: string;
+  text: string;
+  count: number;
+}
+
 const FACTORY_PARAMS: DefaultParams = {
   heartbeat_s: 3,
   silence_warn_s: 10,
@@ -21,7 +29,7 @@ const FACTORY_PARAMS: DefaultParams = {
   max_upload_mb: 20,
 };
 
-/** The saved default list of allowed sites & exam timers: starts every new exam, survives reset_exam. */
+/** The saved default list of allowed sites, exam timers & reusable student rosters: survives reset_exam. */
 export function Defaults() {
   const [text, setText] = useState("");
   const [loaded, setLoaded] = useState(false);
@@ -31,11 +39,19 @@ export function Defaults() {
   const [paramsLoaded, setParamsLoaded] = useState(false);
   const [paramsMsg, setParamsMsg] = useState<string | null>(null);
 
+  const [rosters, setRosters] = useState<SavedRoster[]>([]);
+  const [editId, setEditId] = useState<string | null>(null);
+  const [rosterName, setRosterName] = useState("");
+  const [rosterText, setRosterText] = useState("");
+  const [rosterMsg, setRosterMsg] = useState<string | null>(null);
+
   const load = () => invoke<string[]>("default_allowlist").then((l) => { setText(l.join("\n")); setLoaded(true); });
   const loadParams = () => invoke<DefaultParams>("default_params").then((p) => { setParams(p); setParamsLoaded(true); });
+  const loadRosters = () => invoke<SavedRoster[]>("saved_rosters").then(setRosters);
   useEffect(() => {
     load();
     loadParams();
+    loadRosters();
   }, []);
 
   const save = useMutation({
@@ -51,6 +67,32 @@ export function Defaults() {
       setParamsMsg("تنظیمات پیش‌فرض ذخیره شد و از آزمون بعدی اعمال می‌شود");
     },
     onError: (e) => setParamsMsg(String(e)),
+  });
+
+  const saveRoster = useMutation({
+    mutationFn: () => invoke<SavedRoster[]>("save_roster_preset", { id: editId, name: rosterName, text: rosterText }),
+    onSuccess: (list) => {
+      setRosters(list);
+      setRosterMsg(editId ? "لیست دانشجوها ویرایش و ذخیره شد" : "لیست جدید ذخیره شد و در همه‌ی آزمون‌ها با یک کلیک قابل ایمپورت است");
+      setEditId(null);
+      setRosterName("");
+      setRosterText("");
+    },
+    onError: (e) => setRosterMsg(String(e)),
+  });
+
+  const deleteRoster = useMutation({
+    mutationFn: (id: string) => invoke<SavedRoster[]>("delete_roster_preset", { id }),
+    onSuccess: (list, id) => {
+      setRosters(list);
+      if (editId === id) {
+        setEditId(null);
+        setRosterName("");
+        setRosterText("");
+      }
+      setRosterMsg("لیست حذف شد");
+    },
+    onError: (e) => setRosterMsg(String(e)),
   });
 
   const num = (v: string, fallback: number) => {
@@ -167,6 +209,85 @@ export function Defaults() {
           <div className="flex gap-2">
             <Button onClick={() => save.mutate()} disabled={!loaded}>ذخیره</Button>
             <Button variant="ghost" onClick={() => load()}>بازگردانی آخرین ذخیره</Button>
+          </div>
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2"><Users className="size-4" /> پیش‌فرض‌ها — لیست‌های دانشجو</CardTitle>
+        </CardHeader>
+        <CardContent className="space-y-3">
+          <p className="text-xs text-muted-foreground">
+            لیست‌های دانشجو را یک‌بار اینجا ذخیره کنید تا برای همیشه روی سیستم بمانند (با پاک‌کردن آزمون حذف نمی‌شوند) و در هر آزمون با یک کلیک ایمپورت شوند.
+          </p>
+          {rosterMsg && <p className="num rounded-md border bg-card p-2 text-xs">{rosterMsg}</p>}
+          {rosters.length > 0 && (
+            <div className="space-y-2">
+              {rosters.map((r) => (
+                <div key={r.id} className="flex items-center gap-2 rounded-md border bg-card/60 px-3 py-2 text-xs">
+                  <span className="font-semibold">{r.name}</span>
+                  <span className="num text-muted-foreground">({r.count} نفر)</span>
+                  <div className="mr-auto flex gap-1">
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => {
+                        setEditId(r.id);
+                        setRosterName(r.name);
+                        setRosterText(r.text);
+                        setRosterMsg(null);
+                      }}
+                    >
+                      <Pencil className="size-3.5" /> ویرایش
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="text-danger"
+                      onClick={() => confirm(`حذف لیست «${r.name}»؟`) && deleteRoster.mutate(r.id)}
+                    >
+                      <Trash2 className="size-3.5" /> حذف
+                    </Button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+          <div className="space-y-2 border-t pt-3">
+            <div>
+              <Label>{editId ? "ویرایش نام لیست" : "نام لیست جدید"}</Label>
+              <Input value={rosterName} onChange={(e) => setRosterName(e.target.value)} placeholder="مثلاً: گروه ۱ — پاییز ۱۴۰۴" />
+            </div>
+            <div>
+              <Label>دانشجوها (هر خط یک شماره دانشجویی و نام با کاما)</Label>
+              <Textarea
+                className="num"
+                dir="ltr"
+                rows={6}
+                placeholder={"810101234,علی رضایی\n810101235,سارا احمدی"}
+                value={rosterText}
+                onChange={(e) => setRosterText(e.target.value)}
+              />
+            </div>
+            <div className="flex gap-2">
+              <Button disabled={!rosterName.trim() || !rosterText.trim() || saveRoster.isPending} onClick={() => saveRoster.mutate()}>
+                {editId ? "ذخیره تغییرات" : "ذخیره لیست"}
+              </Button>
+              {editId && (
+                <Button
+                  variant="ghost"
+                  onClick={() => {
+                    setEditId(null);
+                    setRosterName("");
+                    setRosterText("");
+                    setRosterMsg(null);
+                  }}
+                >
+                  انصراف از ویرایش
+                </Button>
+              )}
+            </div>
           </div>
         </CardContent>
       </Card>

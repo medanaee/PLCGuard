@@ -157,6 +157,74 @@ impl TaEngine {
         clean
     }
 
+    /// Saved named student roster presets (global, survives `reset_exam`).
+    pub fn saved_rosters(&self) -> Vec<SavedRoster> {
+        let st = self.inn.store.lock().unwrap_or_else(|e| e.into_inner());
+        st.pref_get("saved_rosters")
+            .and_then(|s| serde_json::from_str::<Vec<SavedRoster>>(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_roster_preset(&self, id: Option<String>, name: String, text: String) -> R<Vec<SavedRoster>> {
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            return Err("نام لیست نمی‌تواند خالی باشد".into());
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut clean_lines = Vec::new();
+        for (n, line) in text.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let (sid, sname) = match line.find(|c: char| c == ',' || c == '\t' || c == ' ' || c == ';') {
+                Some(i) => (line[..i].trim(), line[i + 1..].trim()),
+                None => (line, ""),
+            };
+            if !valid_student_id(sid) {
+                return Err(format!("خط {}: شماره دانشجویی نامعتبر ({sid})", n + 1));
+            }
+            if seen.insert(sid.to_string()) {
+                if sname.is_empty() {
+                    clean_lines.push(sid.to_string());
+                } else {
+                    clean_lines.push(format!("{sid},{sname}"));
+                }
+            }
+        }
+        if clean_lines.is_empty() {
+            return Err("حداقل یک دانشجو وارد کنید".into());
+        }
+        let clean_text = clean_lines.join("\n");
+        let count = clean_lines.len();
+        let mut list = self.saved_rosters();
+        if let Some(edit_id) = id.filter(|s| !s.trim().is_empty()) {
+            if let Some(item) = list.iter_mut().find(|r| r.id == edit_id) {
+                item.name = name;
+                item.text = clean_text;
+                item.count = count;
+            } else {
+                list.push(SavedRoster { id: edit_id, name, text: clean_text, count });
+            }
+        } else {
+            let new_id = plcguard_core::crypto::Nonce12::random().to_hex();
+            list.push(SavedRoster { id: new_id, name, text: clean_text, count });
+        }
+        if let Ok(json) = serde_json::to_string(&list) {
+            self.inn.store.lock().unwrap_or_else(|e| e.into_inner()).pref_set("saved_rosters", &json);
+        }
+        Ok(list)
+    }
+
+    pub fn delete_roster_preset(&self, id: String) -> Vec<SavedRoster> {
+        let mut list = self.saved_rosters();
+        list.retain(|r| r.id != id);
+        if let Ok(json) = serde_json::to_string(&list) {
+            self.inn.store.lock().unwrap_or_else(|e| e.into_inner()).pref_set("saved_rosters", &json);
+        }
+        list
+    }
+
     /// Saves `list` as the default allowed sites: additions and removals are shared with the other TAs.
     /// Returns how many entries changed.
     pub fn save_default_allowlist(&self, list: Vec<String>) -> usize {
@@ -328,6 +396,14 @@ impl TaEngine {
             .into(),
         }
     }
+}
+
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
+pub struct SavedRoster {
+    pub id: String,
+    pub name: String,
+    pub text: String,
+    pub count: usize,
 }
 
 #[derive(Clone, Debug, Serialize, serde::Deserialize)]

@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use plcguard_ta_engine::{DefaultParams, Snapshot, StudentDetail, TaConfig, TaEngine};
+use plcguard_ta_engine::{DefaultParams, SavedRoster, Snapshot, StudentDetail, TaConfig, TaEngine};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -38,6 +38,21 @@ fn default_params(st: State<'_, App>) -> DefaultParams {
 #[tauri::command]
 fn save_default_params(st: State<'_, App>, params: DefaultParams) -> DefaultParams {
     st.eng.save_default_params(params)
+}
+
+#[tauri::command]
+fn saved_rosters(st: State<'_, App>) -> Vec<SavedRoster> {
+    st.eng.saved_rosters()
+}
+
+#[tauri::command]
+fn save_roster_preset(st: State<'_, App>, id: Option<String>, name: String, text: String) -> Result<Vec<SavedRoster>, String> {
+    st.eng.save_roster_preset(id, name, text)
+}
+
+#[tauri::command]
+fn delete_roster_preset(st: State<'_, App>, id: String) -> Vec<SavedRoster> {
+    st.eng.delete_roster_preset(id)
 }
 
 #[tauri::command]
@@ -270,7 +285,7 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            get_snapshot, default_allowlist, save_default_allowlist, default_params, save_default_params, student_detail, signal_student, grant_offline, save_offline_log, create_exam, join_exam, decide_join, update_spec, refresh_required_bssid, set_roster, start_exam, pause_exam, resume_exam, end_exam, clear_overlay, add_peer, reset_exam, save_export,
+            get_snapshot, default_allowlist, save_default_allowlist, default_params, save_default_params, saved_rosters, save_roster_preset, delete_roster_preset, student_detail, signal_student, grant_offline, save_offline_log, create_exam, join_exam, decide_join, update_spec, refresh_required_bssid, set_roster, start_exam, pause_exam, resume_exam, end_exam, clear_overlay, add_peer, reset_exam, save_export,
             stage_file_chunk, add_shared_file, remove_shared_file, set_files_visible, set_uploads_open, set_max_upload_mb, export_upload, export_all_uploads, export_student_uploads_zip, export_all_data_zip, export_reports_zip
         ])
         .run(tauri::generate_context!())

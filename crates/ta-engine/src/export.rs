@@ -178,7 +178,8 @@ fn render_report_html(exam_name: &str, row: &StudentRow, detail: &StudentDetail,
     };
     format!(
         "<!doctype html><html lang='fa' dir='rtl'><head><meta charset='utf-8'><title>گزارش {}</title>\
-        <style>body{{font-family:Tahoma,sans-serif;background:#0f172a;color:#e2e8f0;margin:24px}}\
+        <link rel='stylesheet' href='https://cdn.jsdelivr.net/gh/rastikerdar/vazirmatn@v33.003/Vazirmatn-font-face.css'>\
+        <style>body{{font-family:'Vazirmatn',Tahoma,sans-serif;background:#0f172a;color:#e2e8f0;margin:24px}}\
         .card{{background:#1e293b;border-radius:10px;padding:18px;max-width:920px;margin:auto;border:1px solid #334155}}\
         .grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin:14px 0}}\
         .box{{background:#0f172a;padding:10px;border-radius:8px}}.lbl{{font-size:12px;color:#94a3b8}}.val{{font-size:18px;font-weight:bold;margin-top:4px}}\
