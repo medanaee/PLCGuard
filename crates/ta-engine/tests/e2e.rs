@@ -762,11 +762,20 @@ async fn signals_per_student_and_broadcast_deliver_and_toggle() {
     let (central, ta2, room, caddr) = two_tas("signals").await;
     central.set_roster("810101234,Ali\n810101235,Sara").unwrap();
     wait_for("roster", || ta2.snapshot().roster_count == 2).await;
-    let addrs = vec![caddr.clone(), format!("127.0.0.1:{}", ta2.port())];
+    let ta2_addr = format!("127.0.0.1:{}", ta2.port());
+    let addrs = vec![caddr.clone(), ta2_addr.clone()];
 
     let s1 = student(&room, "810101234", &addrs, "sig1");
     let s2 = student(&room, "810101235", &addrs, "sig2");
-    wait_for("both accepted", || s1.state().accepted && s1.state().tas.len() >= 2 && s2.state().accepted && s2.state().tas.len() >= 2).await;
+    wait_for("both accepted", || {
+        let a = s1.state();
+        let b = s2.state();
+        a.accepted
+            && b.accepted
+            && a.tas.iter().any(|t| t.connected && t.addr == ta2_addr)
+            && b.tas.iter().any(|t| t.connected && t.addr == caddr)
+    })
+    .await;
 
     // 1. TA2 sends per-student notify + blue border + sound to 810101234 only
     ta2.signal_student("810101234", Some("لطفاً به میز جلو بیایید".into()), Some(true), Some(true)).unwrap();
@@ -842,10 +851,17 @@ async fn ta_failover_student_stays_online_when_central_stops() {
     let (central, ta2, room, caddr) = two_tas("failover").await;
     central.set_roster("810101234,Ali").unwrap();
     wait_for("roster", || ta2.snapshot().roster_count == 1).await;
-    let addrs = vec![caddr.clone(), format!("127.0.0.1:{}", ta2.port())];
+    let ta2_addr = format!("127.0.0.1:{}", ta2.port());
+    let addrs = vec![caddr.clone(), ta2_addr.clone()];
 
     let st = student(&room, "810101234", &addrs, "failover");
-    wait_for("connected to both TAs", || st.state().accepted && st.state().tas.len() >= 2).await;
+    wait_for("connected to both TAs", || {
+        let s = st.state();
+        s.accepted
+            && s.tas.iter().any(|t| t.connected && t.addr == caddr)
+            && s.tas.iter().any(|t| t.connected && t.addr == ta2_addr)
+    })
+    .await;
 
     central.start_exam().unwrap();
     wait_for("running", || st.state().phase == "running" && ta2.snapshot().phase == "running").await;
@@ -854,7 +870,7 @@ async fn ta_failover_student_stays_online_when_central_stops() {
     central.reset_exam();
     sleep(Duration::from_millis(800)).await;
     assert!(st.state().accepted);
-    assert!(st.state().tas.iter().any(|t| t.connected));
+    assert!(st.state().tas.iter().any(|t| t.connected && t.addr == ta2_addr));
     assert!(ta2.snapshot().students.iter().any(|r| r.id == "810101234" && matches!(r.status.as_str(), "online" | "nofw")));
 
     // TA2 can still signal the student after central is gone

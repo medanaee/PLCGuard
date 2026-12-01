@@ -493,7 +493,9 @@ async fn link_manager(sh: Arc<Shared>) {
     if !sh.cfg.light {
         discovery(sh.cfg.room_code.clone(), addr_tx.clone());
         tokio::spawn(udp_discovery(sh.clone(), addr_tx.clone()));
-        tokio::spawn(subnet_scan(sh.clone(), addr_tx));
+        if sh.cfg.manual_addrs.is_empty() {
+            tokio::spawn(subnet_scan(sh.clone(), addr_tx));
+        }
     }
     let mut known: HashSet<String> = HashSet::new();
     while let Some(a) = addr_rx.recv().await {
