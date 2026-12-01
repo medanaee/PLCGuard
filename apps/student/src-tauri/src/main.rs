@@ -236,12 +236,55 @@ fn stage_file_chunk(id: String, chunk: Vec<u8>, reset: bool) -> Result<String, S
     Ok(path.to_string_lossy().into_owned())
 }
 
+/// Resolves a writable Downloads/PLCGuard directory on Windows, macOS, and Linux (including under `sudo`).
+fn resolve_download_dir(app: &AppHandle) -> std::path::PathBuf {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Ok(sudo_user) = std::env::var("SUDO_USER") {
+            let sudo_user = sudo_user.trim();
+            if !sudo_user.is_empty() && sudo_user != "root" {
+                let home = std::path::PathBuf::from("/home").join(sudo_user);
+                if home.is_dir() {
+                    let dl = home.join("Downloads");
+                    if dl.is_dir() {
+                        return dl.join("PLCGuard");
+                    }
+                    return home.join("PLCGuard");
+                }
+            }
+        }
+    }
+    if let Ok(d) = app.path().download_dir() {
+        return d.join("PLCGuard");
+    }
+    if let Ok(d) = app.path().document_dir() {
+        return d.join("PLCGuard");
+    }
+    if let Ok(h) = app.path().home_dir() {
+        return h.join("Downloads").join("PLCGuard");
+    }
+    if let Ok(d) = app.path().app_data_dir() {
+        return d.join("downloads");
+    }
+    std::env::temp_dir().join("PLCGuard-downloads")
+}
+
 #[tauri::command]
 async fn download_file(app: AppHandle, st: State<'_, App>, file_id: String) -> Result<String, String> {
     let eng = engine(&st)?;
-    let base = app.path().download_dir().or_else(|_| app.path().document_dir()).map_err(|e| e.to_string())?;
-    let dir = base.join("PLCGuard");
-    eng.download_file(&file_id, &dir).await
+    let dir = resolve_download_dir(&app);
+    let saved = eng.download_file(&file_id, &dir).await?;
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        // When running as root via sudo, ensure the student user can read/open the downloaded file.
+        if let Ok(sudo_user) = std::env::var("SUDO_USER") {
+            let sudo_user = sudo_user.trim();
+            if !sudo_user.is_empty() && sudo_user != "root" {
+                let _ = std::process::Command::new("chown").args(["-R", &format!("{sudo_user}:{sudo_user}"), &dir.to_string_lossy()]).status();
+            }
+        }
+    }
+    Ok(saved)
 }
 
 #[tauri::command]

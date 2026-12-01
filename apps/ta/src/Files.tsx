@@ -71,9 +71,25 @@ export function Files({ s }: { s: Snapshot }) {
 
   const exportAll = useMutation({
     mutationFn: () => invoke<[number, string]>("export_all_uploads"),
-    onSuccess: ([n, dir]) => setMsg(`${n} فایل رمزگشایی و ذخیره شد در: ${dir}`),
+    onSuccess: ([n, path]) => setMsg(`${n} فایل رمزگشایی و در زیپ ذخیره شد: ${path}`),
     onError: (e) => setMsg(String(e)),
   });
+
+  const exportStudent = useMutation({
+    mutationFn: (studentId: string) => invoke<[number, string]>("export_student_uploads_zip", { studentId }),
+    onSuccess: ([n, path]) => setMsg(`${n} فایل این دانشجو در زیپ ذخیره شد: ${path}`),
+    onError: (e) => setMsg(String(e)),
+  });
+
+  const studentNames = new Map(s.students.map((st) => [st.id, st.name]));
+  const groupedUploads = Array.from(
+    s.uploaded_files.reduce((map, u) => {
+      const arr = map.get(u.student_id) ?? [];
+      arr.push(u);
+      map.set(u.student_id, arr);
+      return map;
+    }, new Map<string, typeof s.uploaded_files>()),
+  );
 
   const onPickFiles = async (list: FileList | null) => {
     if (!list || list.length === 0) return;
@@ -178,25 +194,46 @@ export function Files({ s }: { s: Snapshot }) {
           )}
           <div className="flex items-center justify-between">
             <span className="text-xs text-muted-foreground">
-              تعداد فایل‌های دریافتی: <span className="num font-semibold">{s.uploaded_files.length}</span>
+              تعداد فایل‌های دریافتی: <span className="num font-semibold">{s.uploaded_files.length}</span> ({groupedUploads.length} دانشجو)
             </span>
             {s.uploaded_files.length > 0 && (
               <Button variant="outline" size="sm" disabled={exportAll.isPending} onClick={() => exportAll.mutate()}>
-                <Download className="size-3.5" /> رمزگشایی و ذخیره همه
+                <Download className="size-3.5" /> ذخیره همه فایل‌ها (ZIP)
               </Button>
             )}
           </div>
-          <div className="max-h-96 divide-y overflow-auto rounded-md border">
-            {s.uploaded_files.length === 0 && <p className="p-4 text-center text-xs text-muted-foreground">هنوز فایلی آپلود نشده است</p>}
-            {s.uploaded_files.map((u) => (
-              <div key={u.id} className="flex items-center gap-2 px-3 py-2 text-xs">
-                <span className="num w-20 shrink-0 font-semibold">{u.student_id}</span>
-                <span className="min-w-0 flex-1 truncate" dir="ltr" title={u.name}>{u.name}</span>
-                <span className="num text-muted-foreground">{fmtSize(u.size)}</span>
-                <span className="num text-muted-foreground">{time(u.ts_ms)}</span>
-                <Button size="sm" variant="outline" onClick={() => exportOne.mutate(u.id)} title="رمزگشایی و ذخیره">
-                  <Upload className="size-3.5 rotate-180" />
-                </Button>
+          <div className="max-h-96 space-y-2 overflow-auto">
+            {s.uploaded_files.length === 0 && (
+              <p className="rounded-md border p-4 text-center text-xs text-muted-foreground">هنوز فایلی آپلود نشده است</p>
+            )}
+            {groupedUploads.map(([sid, files]) => (
+              <div key={sid} className="overflow-hidden rounded-md border">
+                <div className="flex items-center gap-2 bg-muted/60 px-3 py-1.5 text-xs">
+                  <span className="num font-semibold">{sid}</span>
+                  <span className="text-muted-foreground">{studentNames.get(sid) || "—"}</span>
+                  <Badge tone="neutral">{files.length} فایل</Badge>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="mr-auto"
+                    disabled={exportStudent.isPending}
+                    onClick={() => exportStudent.mutate(sid)}
+                  >
+                    <Download className="size-3.5" /> دانلود همه فایل‌های این دانشجو (ZIP)
+                  </Button>
+                </div>
+                <div className="divide-y">
+                  {files.map((u) => (
+                    <div key={u.id} className="flex items-center gap-2 px-3 py-1.5 text-xs">
+                      <span className="min-w-0 flex-1 truncate" dir="ltr" title={u.name}>{u.name}</span>
+                      <span className="num text-muted-foreground">{fmtSize(u.size)}</span>
+                      <span className="num text-muted-foreground">{time(u.ts_ms)}</span>
+                      <Button size="sm" variant="outline" onClick={() => exportOne.mutate(u.id)} title="رمزگشایی و ذخیره این فایل">
+                        <Upload className="size-3.5 rotate-180" />
+                      </Button>
+                    </div>
+                  ))}
+                </div>
               </div>
             ))}
           </div>

@@ -216,8 +216,8 @@ impl TaEngine {
         self.publish_repo(|r| r.max_upload_mb = clamped)
     }
 
-    /// Decrypts a student's uploaded file (stored encrypted with TA-only vault key) into `dest_dir`.
-    pub fn export_upload(&self, file_id: &str, dest_dir: &Path) -> Result<String, String> {
+    /// Decrypts a student's uploaded file into memory (TA-only vault key).
+    pub(crate) fn decrypt_upload_bytes(&self, file_id: &str) -> Result<(UploadedFileMeta, Vec<u8>), String> {
         let ex = self.inn.exam().ok_or("آزمونی تنظیم نشده")?;
         let meta = self
             .inn
@@ -238,6 +238,12 @@ impl TaEngine {
         let key = vault_key(&ex.signer, &meta.id);
         let aad = format!("{}|{}|{}", meta.student_id, meta.id, meta.name);
         let plain = open(&key, aad.as_bytes(), &Nonce12(n), &blob[12..]).map_err(|_| "رمزگشایی فایل ناموفق بود".to_string())?;
+        Ok((meta, plain))
+    }
+
+    /// Decrypts a student's uploaded file (stored encrypted with TA-only vault key) into `dest_dir`.
+    pub fn export_upload(&self, file_id: &str, dest_dir: &Path) -> Result<String, String> {
+        let (meta, plain) = self.decrypt_upload_bytes(file_id)?;
         std::fs::create_dir_all(dest_dir).map_err(|e| e.to_string())?;
         let out_name = format!("{}_{}", meta.student_id, sanitize_name(&meta.name));
         let out_path = dest_dir.join(out_name);

@@ -653,4 +653,34 @@ async fn file_repo_visibility_download_and_encrypted_upload_delete() {
     let reup = st.upload_file("answer.zip", &up_src).await.unwrap();
     assert_eq!(central.snapshot().uploaded_files.len(), 1);
     assert_ne!(reup.id, uploaded.id);
+
+    // 7. Full ZIP, reports-only ZIP, uploads-only ZIP, and per-student uploads ZIP
+    let full_zip = work.join("full.zip");
+    central.export_all_data_zip(&full_zip).unwrap();
+    let full_bytes = std::fs::read(&full_zip).unwrap();
+    assert_eq!(&full_bytes[..4], b"PK\x03\x04");
+    let full_str = String::from_utf8_lossy(&full_bytes);
+    assert!(full_str.contains("810101234-Ali/Uploads/answer.zip"));
+    assert!(full_str.contains("810101234-Ali/report.txt"));
+    assert!(full_str.contains("810101234-Ali/report.html"));
+    assert!(full_str.contains("810101234-Ali/report.png"));
+    assert!(full_bytes.windows(4).any(|w| w == b"\x89PNG"));
+
+    let rep_zip = work.join("reports.zip");
+    central.export_reports_zip(&rep_zip).unwrap();
+    let rep_str = String::from_utf8_lossy(&std::fs::read(&rep_zip).unwrap()).into_owned();
+    assert!(rep_str.contains("810101234-Ali/report.html"));
+    assert!(rep_str.contains("810101234-Ali/report.png"));
+    assert!(!rep_str.contains("Uploads/"));
+
+    let up_zip = work.join("uploads.zip");
+    let (cnt, _) = central.export_uploads_zip(&up_zip).unwrap();
+    assert_eq!(cnt, 1);
+    let up_str = String::from_utf8_lossy(&std::fs::read(&up_zip).unwrap()).into_owned();
+    assert!(up_str.contains("810101234-Ali/answer.zip"));
+    assert!(!up_str.contains("Uploads/"));
+
+    let one_zip = work.join("one.zip");
+    let (cnt1, _) = central.export_student_uploads_zip("810101234", &one_zip).unwrap();
+    assert_eq!(cnt1, 1);
 }

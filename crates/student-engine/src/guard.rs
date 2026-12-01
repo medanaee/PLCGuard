@@ -228,7 +228,15 @@ pub async fn fw_loop(sh: Arc<Shared>) {
             reported_off = false;
             continue;
         }
-        let present = sh.fw.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(false, |f| f.active());
+        let present = {
+            let mut ok = sh.fw.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(false, |f| f.active());
+            if !ok {
+                // Re-check once after a brief pause to avoid false transient red flashes.
+                sleep(Duration::from_millis(350)).await;
+                ok = sh.fw.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(false, |f| f.active());
+            }
+            ok
+        };
         if !present {
             // someone removed our rules (or the engine broke): say so and try to restore
             if !reported_off {

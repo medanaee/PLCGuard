@@ -167,16 +167,54 @@ fn set_max_upload_mb(st: State<'_, App>, max_mb: u32) -> Result<(), String> {
     st.eng.set_max_upload_mb(max_mb)
 }
 
+fn resolve_export_dir(app: &AppHandle) -> std::path::PathBuf {
+    if let Ok(d) = app.path().document_dir() {
+        return d.join("PLCGuard");
+    }
+    if let Ok(d) = app.path().download_dir() {
+        return d.join("PLCGuard");
+    }
+    if let Ok(h) = app.path().home_dir() {
+        return h.join("PLCGuard");
+    }
+    if let Ok(d) = app.path().app_data_dir() {
+        return d.join("exports");
+    }
+    std::env::temp_dir().join("PLCGuard-exports")
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
 #[tauri::command]
 fn export_upload(app: AppHandle, st: State<'_, App>, file_id: String) -> Result<String, String> {
-    let dir = app.path().document_dir().map_err(|e| e.to_string())?.join("PLCGuard").join("uploads");
+    let dir = resolve_export_dir(&app).join("uploads");
     st.eng.export_upload(&file_id, &dir)
 }
 
 #[tauri::command]
 fn export_all_uploads(app: AppHandle, st: State<'_, App>) -> Result<(usize, String), String> {
-    let dir = app.path().document_dir().map_err(|e| e.to_string())?.join("PLCGuard").join("uploads");
-    st.eng.export_all_uploads(&dir)
+    let path = resolve_export_dir(&app).join(format!("exam-files-{}.zip", now_secs()));
+    st.eng.export_uploads_zip(&path)
+}
+
+#[tauri::command]
+fn export_student_uploads_zip(app: AppHandle, st: State<'_, App>, student_id: String) -> Result<(usize, String), String> {
+    let path = resolve_export_dir(&app).join(format!("files-{}-{}.zip", student_id, now_secs()));
+    st.eng.export_student_uploads_zip(&student_id, &path)
+}
+
+#[tauri::command]
+fn export_all_data_zip(app: AppHandle, st: State<'_, App>) -> Result<String, String> {
+    let path = resolve_export_dir(&app).join(format!("exam-full-{}.zip", now_secs()));
+    st.eng.export_all_data_zip(&path)
+}
+
+#[tauri::command]
+fn export_reports_zip(app: AppHandle, st: State<'_, App>) -> Result<String, String> {
+    let path = resolve_export_dir(&app).join(format!("exam-reports-{}.zip", now_secs()));
+    st.eng.export_reports_zip(&path)
 }
 
 /// Writes a CSV into the user's Documents/PLCGuard folder and returns its path.
@@ -217,7 +255,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             get_snapshot, default_allowlist, save_default_allowlist, student_detail, grant_offline, save_offline_log, create_exam, join_exam, decide_join, update_spec, refresh_required_bssid, set_roster, start_exam, pause_exam, resume_exam, end_exam, clear_overlay, add_peer, reset_exam, save_export,
-            stage_file_chunk, add_shared_file, remove_shared_file, set_files_visible, set_uploads_open, set_max_upload_mb, export_upload, export_all_uploads
+            stage_file_chunk, add_shared_file, remove_shared_file, set_files_visible, set_uploads_open, set_max_upload_mb, export_upload, export_all_uploads, export_student_uploads_zip, export_all_data_zip, export_reports_zip
         ])
         .run(tauri::generate_context!())
         .expect("error while running PLCGuard TA");

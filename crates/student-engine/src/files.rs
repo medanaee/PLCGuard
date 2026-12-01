@@ -73,6 +73,7 @@ async fn download_once(sh: &Arc<Shared>, addr: &str, meta: &SharedFileMeta) -> R
     let mut expected_size = meta.size;
     let mut expected_sha = meta.sha256.clone();
     let mut buf: Vec<u8> = Vec::with_capacity(meta.size.min(64 * 1024 * 1024) as usize);
+    let mut last_pct: u8 = 255;
 
     loop {
         let f: Frame = timeout(Duration::from_secs(60), read_frame(&mut s))
@@ -113,16 +114,19 @@ async fn download_once(sh: &Arc<Shared>, addr: &str, meta: &SharedFileMeta) -> R
                 } else {
                     ((buf.len() as u64 * 100) / expected_size).min(99) as u8
                 };
-                let name = meta.name.clone();
-                sh.update_ui(|u| {
-                    u.dl_status = Some(TransferStatus {
-                        name,
-                        phase: "transferring".into(),
-                        queue_pos: 0,
-                        pct,
-                        detail: format!("در حال دانلود ({pct}٪)…"),
+                if pct != last_pct {
+                    last_pct = pct;
+                    let name = meta.name.clone();
+                    sh.update_ui(|u| {
+                        u.dl_status = Some(TransferStatus {
+                            name,
+                            phase: "transferring".into(),
+                            queue_pos: 0,
+                            pct,
+                            detail: format!("در حال دانلود ({pct}٪)…"),
+                        });
                     });
-                });
+                }
             }
             Frame::FileDone { sha256 } => {
                 let want = if sha256.is_empty() { expected_sha } else { sha256 };
@@ -296,6 +300,7 @@ impl StudentEngine {
 
         let tx_key = derive_key(&sh.key, &upload_nonce.0, b"plcguard/upload/v1");
         let mut sent = 0usize;
+        let mut last_pct: u8 = 255;
         for (i, chunk) in data.chunks(CHUNK_SIZE).enumerate() {
             let seq = i as u32;
             let aad = format!("{sid}|{clean}|{seq}");
@@ -305,16 +310,19 @@ impl StudentEngine {
                 .map_err(|e| format!("ارسال بسته آپلود ناموفق: {e}"))?;
             sent += chunk.len();
             let pct = if data.is_empty() { 100 } else { ((sent as u64 * 100) / data.len() as u64).min(99) as u8 };
-            let n = clean.clone();
-            sh.update_ui(|u| {
-                u.ul_status = Some(TransferStatus {
-                    name: n,
-                    phase: "transferring".into(),
-                    queue_pos: 0,
-                    pct,
-                    detail: format!("در حال آپلود رمزنگاری‌شده ({pct}٪)…"),
+            if pct != last_pct {
+                last_pct = pct;
+                let n = clean.clone();
+                sh.update_ui(|u| {
+                    u.ul_status = Some(TransferStatus {
+                        name: n,
+                        phase: "transferring".into(),
+                        queue_pos: 0,
+                        pct,
+                        detail: format!("در حال آپلود رمزنگاری‌شده ({pct}٪)…"),
+                    });
                 });
-            });
+            }
         }
         write_frame(&mut s, &Frame::FileUploadDone)
             .await

@@ -39,6 +39,21 @@ export function Settings({ s }: { s: Snapshot }) {
     onSuccess: (p) => setMsg(`ذخیره شد: ${p}`),
     onError: (e) => setMsg(String(e)),
   });
+  const expAll = useMutation({
+    mutationFn: () => invoke<string>("export_all_data_zip"),
+    onSuccess: (p) => setMsg(`زیپ کامل داده‌ها ذخیره شد: ${p}`),
+    onError: (e) => setMsg(String(e)),
+  });
+  const expReports = useMutation({
+    mutationFn: () => invoke<string>("export_reports_zip"),
+    onSuccess: (p) => setMsg(`زیپ گزارش‌ها ذخیره شد: ${p}`),
+    onError: (e) => setMsg(String(e)),
+  });
+  const expUploads = useMutation({
+    mutationFn: () => invoke<[number, string]>("export_all_uploads"),
+    onSuccess: ([n, p]) => setMsg(`${n} فایل آپلودی در زیپ ذخیره شد: ${p}`),
+    onError: (e) => setMsg(String(e)),
+  });
 
   return (
     <div className="grid gap-3 lg:grid-cols-2">
@@ -142,6 +157,9 @@ export function Settings({ s }: { s: Snapshot }) {
           >
             خروج و پاک‌کردن آزمون
           </Button>
+          <Button onClick={() => expAll.mutate()} disabled={expAll.isPending}><Download className="size-3.5" /> دانلود همه داده‌ها (ZIP کامل)</Button>
+          <Button variant="outline" onClick={() => expReports.mutate()} disabled={expReports.isPending}><Download className="size-3.5" /> دانلود گزارش‌ها بدون فایل (ZIP)</Button>
+          <Button variant="outline" onClick={() => expUploads.mutate()} disabled={expUploads.isPending}><Download className="size-3.5" /> دانلود فایل‌های آپلودی (ZIP)</Button>
           <Button variant="outline" onClick={() => exp.mutate("summary")}><Download className="size-3.5" /> خلاصه دانشجوها (CSV)</Button>
           <Button variant="outline" onClick={() => exp.mutate("events")}><Download className="size-3.5" /> همه رویدادها (CSV)</Button>
         </CardContent>

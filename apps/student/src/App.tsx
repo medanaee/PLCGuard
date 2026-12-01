@@ -459,6 +459,7 @@ async function stageStudentFile(file: File): Promise<string> {
 
 function FilesCards({ s }: { s: UiState }) {
   const [dlBusy, setDlBusy] = useState<string | null>(null);
+  const [dlAllMsg, setDlAllMsg] = useState<string | null>(null);
   const [ulBusy, setUlBusy] = useState(false);
   const [ulErr, setUlErr] = useState<string | null>(null);
   const [dlErr, setDlErr] = useState<string | null>(null);
@@ -475,10 +476,31 @@ function FilesCards({ s }: { s: UiState }) {
   const onDownload = async (fileId: string) => {
     setDlBusy(fileId);
     setDlErr(null);
+    setDlAllMsg(null);
     try {
       await invoke<string>("download_file", { fileId });
     } catch (e) {
       setDlErr(String(e));
+    }
+    setDlBusy(null);
+  };
+
+  const onDownloadAll = async () => {
+    if (!s.shared_files?.length) return;
+    setDlBusy("__all__");
+    setDlErr(null);
+    setDlAllMsg(null);
+    let ok = 0;
+    let lastPath = "";
+    try {
+      for (const f of s.shared_files) {
+        lastPath = await invoke<string>("download_file", { fileId: f.id });
+        ok += 1;
+      }
+      const folder = lastPath.replace(/[\\/][^\\/]+$/, "");
+      setDlAllMsg(`همه‌ی ${ok} فایل با موفقیت ذخیره شد در: ${folder}`);
+    } catch (e) {
+      setDlErr(`پس از ${ok} فایل خطا رخ داد: ${String(e)}`);
     }
     setDlBusy(null);
   };
@@ -524,7 +546,12 @@ function FilesCards({ s }: { s: UiState }) {
         <Card>
           <CardHeader>
             <CardTitle>فایل‌های آزمون (دانلود)</CardTitle>
-            <Badge tone="info">{s.shared_files.length} فایل</Badge>
+            <div className="flex items-center gap-2">
+              <Badge tone="info">{s.shared_files.length} فایل</Badge>
+              <Button size="sm" disabled={dlBusy !== null} onClick={onDownloadAll}>
+                <Download className="size-3.5" /> {dlBusy === "__all__" ? "در حال دانلود همه…" : "دانلود همه"}
+              </Button>
+            </div>
           </CardHeader>
           <CardContent className="space-y-2 text-xs">
             <div className="divide-y rounded border">
@@ -538,6 +565,7 @@ function FilesCards({ s }: { s: UiState }) {
                 </div>
               ))}
             </div>
+            {dlAllMsg && <p className="num rounded bg-ok/10 p-2 text-ok">{dlAllMsg}</p>}
             {s.dl_status && (
               <p className={cn("num rounded p-2", s.dl_status.phase === "error" ? "bg-danger/10 text-danger" : s.dl_status.phase === "done" ? "bg-ok/10 text-ok" : "bg-muted text-muted-foreground")}>
                 {s.dl_status.name}: {s.dl_status.detail}
@@ -650,7 +678,6 @@ function Status({ s }: { s: UiState }) {
 
       {!s.finished && s.phase !== "paused" && !s.offline_active && !s.offline_log_path && <FirewallCard s={s} />}
       {!s.finished && s.phase !== "paused" && <OfflineCard s={s} />}
-      {!s.finished && <FilesCards s={s} />}
 
       <Card>
         <CardHeader>
@@ -670,6 +697,8 @@ function Status({ s }: { s: UiState }) {
           ))}
         </CardContent>
       </Card>
+
+      {!s.finished && <FilesCards s={s} />}
 
       {s.violations > 0 && (
         <Card>
