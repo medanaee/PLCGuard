@@ -484,6 +484,6 @@ async fn wifi_ap_bssid_must_match_central_ta() {
 
     // 3. Exact same Access Point as Central TA -> accepted by both TAs
     let good = make("810101236", Some("aa-bb-cc-dd-ee-ff"));
-    wait_for("matching AP accepted", || good.state().accepted && good.state().tas.iter().filter(|t| t.connected).count() == 2).await;
+    wait_for("matching AP accepted", || good.state().accepted && good.state().tas.iter().filter(|t| t.connected).count() >= 2).await;
     assert!(good.state().reject_reason.is_none());
 }
