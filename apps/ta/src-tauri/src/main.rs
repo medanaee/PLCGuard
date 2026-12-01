@@ -55,7 +55,7 @@ fn update_spec(st: State<'_, App>, allowlist: Vec<String>, grace_s: u32, toleran
 
 #[tauri::command]
 fn refresh_required_bssid(st: State<'_, App>) -> Result<Option<String>, String> {
-    st.eng.refresh_required_bssid()
+    st.eng.refresh_required_ssid()
 }
 
 #[tauri::command]

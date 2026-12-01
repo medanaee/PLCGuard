@@ -111,8 +111,8 @@ async fn student_conn(inn: Arc<Inner>, s: TcpStream, cn: Nonce16, peer: SocketAd
     }
     let key = student_key(&ex.room, &sid);
     let msg = hello.decrypt(&key)?;
-    let (host, os, nonce_ok, precise, student_bssid, student_hwid) = match msg {
-        StudentMsg::Hello { ta_nonce: n, host, os, privileged, bssid, hwid, .. } => (host, os, n == ta_nonce, privileged, bssid, hwid),
+    let (host, os, nonce_ok, precise, student_ssid, student_bssid, student_hwid) = match msg {
+        StudentMsg::Hello { ta_nonce: n, host, os, privileged, ssid, bssid, hwid, .. } => (host, os, n == ta_nonce, privileged, ssid, bssid, hwid),
         _ => return bail("expected hello"),
     };
     let Some(spub) = hello.session_pub else { return bail("no session key") };
@@ -133,14 +133,31 @@ async fn student_conn(inn: Arc<Inner>, s: TcpStream, cn: Nonce16, peer: SocketAd
         return Ok(());
     }
 
-    // Enforce shared Wi-Fi Access Point (BSSID) with the central TA.
-    let required_bssid = inn
-        .spec
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .and_then(|(s, _)| s.required_bssid.as_deref())
-        .and_then(plcguard_student_engine::netwatch::normalize_bssid);
+    // Enforce shared Wi-Fi network (SSID, e.g. UT-WiFi) with the central TA.
+    let (required_ssid, required_bssid) = {
+        let sp = inn.spec.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            sp.as_ref().and_then(|(s, _)| s.required_ssid.clone()).filter(|x| !x.trim().is_empty()),
+            sp.as_ref().and_then(|(s, _)| s.required_bssid.as_deref()).and_then(plcguard_student_engine::netwatch::normalize_bssid),
+        )
+    };
+    if let Some(req_ssid) = required_ssid {
+        let got = student_ssid.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        if got.map_or(true, |g| !g.eq_ignore_ascii_case(&req_ssid)) {
+            let why = match got {
+                None => format!("باید به وای‌فای «{req_ssid}» متصل باشید؛ وای‌فای شناسایی نشد"),
+                Some(g) => format!("وای‌فای شما («{g}») با وای‌فای TA مرکزی («{req_ssid}») یکسان نیست"),
+            };
+            write_frame(&mut wr, &verdict(false, &why)).await?;
+            inn.alert(
+                &sid,
+                "wrong_ap",
+                format!("تلاش اتصال از وای‌فای متفاوت: {} (موردنیاز: {req_ssid})", got.unwrap_or("بدون وای‌فای")),
+                "warn",
+            );
+            return Ok(());
+        }
+    }
     if let Some(req) = required_bssid {
         let got = student_bssid.as_deref().and_then(plcguard_student_engine::netwatch::normalize_bssid);
         if got.as_deref() != Some(req.as_str()) {

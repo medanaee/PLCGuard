@@ -33,6 +33,7 @@ fn student(room: &str, id: &str, addrs: &[String], tag: &str) -> StudentEngine {
             data_dir: dir(&format!("s-{tag}-{id}")),
             light: false,
             allow_vm: true,
+            ssid_override: None,
             bssid_override: None,
             hwid_override: Some(format!("hw-{tag}-{id}")),
         },
@@ -45,7 +46,8 @@ async fn two_tas(tag: &str) -> (Arc<TaEngine>, Arc<TaEngine>, String, String) {
     let noop: plcguard_ta_engine::Sink = Arc::new(|_| {});
     let central = Arc::new(TaEngine::open(TaConfig { data_dir: dir(&format!("c-{tag}")), listen_port: 0 }, noop.clone()).await.unwrap());
     let room = central.create_exam("exam", "", vec!["elearn.ut.ac.ir".into()], "").unwrap();
-    // Avoid Wi-Fi/netsh flakiness in unrelated e2e tests; `wifi_ap_bssid_must_match_central_ta` tests BSSID explicitly.
+    // Avoid Wi-Fi/netsh flakiness in unrelated e2e tests; `wifi_ap_bssid_must_match_central_ta` tests Wi-Fi explicitly.
+    central.set_required_ssid(None).unwrap();
     central.set_required_bssid(None).unwrap();
     let caddr = format!("127.0.0.1:{}", central.port());
     let ta2 = Arc::new(TaEngine::open(TaConfig { data_dir: dir(&format!("t-{tag}")), listen_port: 0 }, noop).await.unwrap());
@@ -452,12 +454,12 @@ async fn wifi_ap_bssid_must_match_central_ta() {
     central.set_roster("810101234,Ali\n810101235,Sara\n810101236,Reza").unwrap();
     wait_for("roster", || ta2.snapshot().roster_count == 3).await;
 
-    // Central TA enforces a specific Wi-Fi Access Point BSSID; TA2 learns it via spec sync.
-    central.set_required_bssid(Some("AA:BB:CC:DD:EE:FF".into())).unwrap();
-    wait_for("bssid synced to TA2", || ta2.snapshot().required_bssid.as_deref() == Some("aa:bb:cc:dd:ee:ff")).await;
+    // Central TA enforces its Wi-Fi network (SSID, e.g. UT-WiFi); TA2 learns it via spec sync.
+    central.set_required_ssid(Some("UT-WiFi".into())).unwrap();
+    wait_for("ssid synced to TA2", || ta2.snapshot().required_ssid.as_deref() == Some("UT-WiFi")).await;
 
     let addrs = vec![caddr, format!("127.0.0.1:{}", ta2.port())];
-    let make = |id: &str, bssid: Option<&str>| {
+    let make = |id: &str, ssid: Option<&str>, bssid: Option<&str>| {
         StudentEngine::start(
             StudentConfig {
                 room_code: room.clone(),
@@ -467,6 +469,7 @@ async fn wifi_ap_bssid_must_match_central_ta() {
                 data_dir: dir(&format!("s-bssid-{id}")),
                 light: false,
                 allow_vm: true,
+                ssid_override: Some(ssid.map(String::from)),
                 bssid_override: Some(bssid.map(String::from)),
                 hwid_override: Some(format!("hw-bssid-{id}")),
             },
@@ -475,20 +478,20 @@ async fn wifi_ap_bssid_must_match_central_ta() {
         .unwrap()
     };
 
-    // 1. Different Access Point -> rejected
-    let wrong_ap = make("810101234", Some("11:22:33:44:55:66"));
-    wait_for("wrong AP rejected", || wrong_ap.state().reject_reason.is_some()).await;
+    // 1. Different Wi-Fi (e.g. phone hotspot) -> rejected
+    let wrong_ap = make("810101234", Some("MyPhoneHotspot"), Some("11:22:33:44:55:66"));
+    wait_for("wrong Wi-Fi rejected", || wrong_ap.state().reject_reason.is_some()).await;
     assert!(!wrong_ap.state().accepted);
-    assert!(wrong_ap.state().reject_reason.unwrap().contains("اکسس پوینت"));
+    assert!(wrong_ap.state().reject_reason.unwrap().contains("وای‌فای"));
 
-    // 2. No Wi-Fi (e.g. Ethernet / hotspot off) -> rejected
-    let no_wifi = make("810101235", None);
+    // 2. No Wi-Fi -> rejected
+    let no_wifi = make("810101235", None, None);
     wait_for("no Wi-Fi rejected", || no_wifi.state().reject_reason.is_some()).await;
     assert!(!no_wifi.state().accepted);
 
-    // 3. Exact same Access Point as Central TA -> accepted by both TAs
-    let good = make("810101236", Some("aa-bb-cc-dd-ee-ff"));
-    wait_for("matching AP accepted", || good.state().accepted && good.state().tas.iter().filter(|t| t.connected).count() >= 2).await;
+    // 3. Same Wi-Fi SSID (case-insensitive, even on 2.4 GHz vs 5 GHz BSSID) -> accepted by both TAs
+    let good = make("810101236", Some("ut-wifi"), Some("d0:21:f9:25:97:e2"));
+    wait_for("matching Wi-Fi accepted", || good.state().accepted && good.state().tas.iter().filter(|t| t.connected).count() >= 2).await;
     assert!(good.state().reject_reason.is_none());
 }
 
@@ -551,6 +554,7 @@ async fn hwid_locks_student_to_laptop_for_exam_only() {
                 data_dir: dir(&format!("s-hw-{tag}-{id}")),
                 light: false,
                 allow_vm: true,
+                ssid_override: None,
                 bssid_override: None,
                 hwid_override: Some(hw.into()),
             },

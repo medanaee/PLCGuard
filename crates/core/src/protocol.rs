@@ -110,8 +110,11 @@ pub struct ExamSpec {
     /// A stretch of absence (silence, app closed, firewall off) shorter than this is ignored when presence is computed.
     #[serde(default = "default_presence_tolerance")]
     pub presence_tolerance_s: u32,
-    /// Wi-Fi Access Point BSSID (lowercase "aa:bb:cc:dd:ee:ff") of the central TA.
-    /// When set, students must be connected to this exact Access Point to connect.
+    /// Wi-Fi network name (SSID, e.g. "UT-WiFi") of the central TA.
+    /// When set, students must be connected to this Wi-Fi network to connect (allows 2.4/5 GHz & hall APs).
+    #[serde(default)]
+    pub required_ssid: Option<String>,
+    /// Optional strict Wi-Fi Access Point BSSID lock.
     #[serde(default)]
     pub required_bssid: Option<String>,
 }
@@ -322,6 +325,9 @@ pub enum StudentMsg {
         os: String,
         app_ver: String,
         privileged: bool,
+        /// Current Wi-Fi network name (SSID) of the student machine, if connected to Wi-Fi.
+        #[serde(default)]
+        ssid: Option<String>,
         /// Current Wi-Fi Access Point BSSID of the student machine, if connected to Wi-Fi.
         #[serde(default)]
         bssid: Option<String>,

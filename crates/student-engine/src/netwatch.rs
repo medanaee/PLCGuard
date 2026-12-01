@@ -240,15 +240,10 @@ pub fn diff(old: &NetSnap, new: &NetSnap) -> Vec<String> {
         }
     }
     match (&old.ssid, &new.ssid) {
-        (Some(a), Some(b)) if a != b => out.push(format!("وای‌فای از «{a}» به «{b}» عوض شد")),
+        (Some(a), Some(b)) if !a.eq_ignore_ascii_case(b) => out.push(format!("وای‌فای از «{a}» به «{b}» عوض شد")),
         (Some(a), None) => out.push(format!("از وای‌فای «{a}» جدا شد")),
         (None, Some(b)) => out.push(format!("به وای‌فای «{b}» وصل شد")),
         _ => {}
-    }
-    if let (Some(a), Some(b)) = (&old.bssid, &new.bssid) {
-        if a != b {
-            out.push(format!("اکسس پوینت وای‌فای عوض شد ({a} ← {b})"));
-        }
     }
     out
 }

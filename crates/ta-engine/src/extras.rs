@@ -46,7 +46,8 @@ impl TaEngine {
             ai_procs: b.ai,
             vm_procs: default_vm_procs(),
             presence_tolerance_s: default_presence_tolerance(),
-            required_bssid: plcguard_student_engine::netwatch::current_bssid(),
+            required_ssid: plcguard_student_engine::netwatch::current_ssid(),
+            required_bssid: None,
             version: 1,
         };
         self.publish(&ex, TaPayload::Spec(spec));
@@ -83,7 +84,25 @@ impl TaEngine {
         Ok(())
     }
 
-    /// Central only: set (or clear) the required Wi-Fi Access Point BSSID that all students must share.
+    /// Central only: set (or clear) the required Wi-Fi SSID (e.g. "UT-WiFi") that all students must share.
+    pub fn set_required_ssid(&self, ssid: Option<String>) -> R<Option<String>> {
+        let ex = self.central()?;
+        let clean = ssid.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let mut s = self.inn.spec.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(s, _)| s.clone()).ok_or("spec")?;
+        s.required_ssid = clean.clone();
+        s.version += 1;
+        self.publish(&ex, TaPayload::Spec(s));
+        Ok(clean)
+    }
+
+    /// Central only: re-detect the central TA's current Wi-Fi SSID and enforce it for all students.
+    pub fn refresh_required_ssid(&self) -> R<Option<String>> {
+        let detected = plcguard_student_engine::netwatch::current_ssid()
+            .ok_or("وای‌فای فعال روی سیستم TA مرکزی شناسایی نشد")?;
+        self.set_required_ssid(Some(detected))
+    }
+
+    /// Central only: set (or clear) an optional strict Wi-Fi Access Point BSSID lock.
     pub fn set_required_bssid(&self, bssid: Option<String>) -> R<Option<String>> {
         let ex = self.central()?;
         let norm = match bssid {

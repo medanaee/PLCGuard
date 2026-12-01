@@ -31,7 +31,7 @@ export function Settings({ s }: { s: Snapshot }) {
   const addPeer = useMutation({ mutationFn: () => invoke("add_peer", { addr: peer }) });
   const refreshAp = useMutation({
     mutationFn: () => invoke<string | null>("refresh_required_bssid"),
-    onSuccess: (b) => setMsg(b ? `اکسس پوینت وای‌فای ثبت شد: ${b}` : "اکسس پوینت ثبت نشد"),
+    onSuccess: (b) => setMsg(b ? `وای‌فای الزامی ثبت شد: ${b}` : "وای‌فای شناسایی نشد"),
     onError: (e) => setMsg(String(e)),
   });
   const exp = useMutation({
@@ -86,16 +86,16 @@ export function Settings({ s }: { s: Snapshot }) {
           {central && <Button onClick={() => spec.mutate()}>اعمال برای همه</Button>}
           <div className="border-t pt-3 text-xs">
             <div className="flex flex-wrap items-center gap-2">
-              <span className="text-muted-foreground">اکسس پوینت وای‌فای TA مرکزی (BSSID):</span>
-              <span className="num font-semibold" dir="ltr">{s.required_bssid ?? "شناسایی نشده (وای‌فای خاموش)"}</span>
+              <span className="text-muted-foreground">وای‌فای الزامی TA مرکزی (SSID):</span>
+              <span className="num font-semibold" dir="ltr">{s.required_ssid ?? "شناسایی نشده (وای‌فای خاموش)"}</span>
               {central && (
                 <Button size="sm" variant="outline" className="mr-auto" disabled={refreshAp.isPending} onClick={() => refreshAp.mutate()}>
-                  به‌روزرسانی اکسس پوینت
+                  به‌روزرسانی وای‌فای
                 </Button>
               )}
             </div>
             <p className="mt-1 text-muted-foreground">
-              دانشجوها فقط در صورتی می‌توانند متصل شوند که دقیقاً به همین اکسس پوینت وای‌فای متصل باشند.
+              دانشجوها فقط در صورتی می‌توانند متصل شوند که به همین شبکه‌ی وای‌فای (۲.۴ یا ۵ گیگاهرتز) متصل باشند.
             </p>
           </div>
         </CardContent>

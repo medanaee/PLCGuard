@@ -36,6 +36,8 @@ pub struct StudentConfig {
     pub light: bool,
     /// Tests only (CI runners run inside VMs): skip the guest-VM refusal check.
     pub allow_vm: bool,
+    /// Tests only: override the detected Wi-Fi SSID.
+    pub ssid_override: Option<Option<String>>,
     /// Tests only: override the detected Wi-Fi AP BSSID.
     pub bssid_override: Option<Option<String>>,
     /// Tests only: override the hardware fingerprint.
@@ -560,10 +562,14 @@ async fn connect_once(sh: &Arc<Shared>, addr: &str) -> Result<(), Box<dyn std::e
 
     // Subscribe before taking the outbox snapshot so nothing is lost.
     let mut live = sh.tx.subscribe();
-    let bssid = match &sh.cfg.bssid_override {
-        Some(v) => v.clone(),
-        None if sh.cfg.light => None,
-        None => tokio::task::spawn_blocking(netwatch::current_bssid).await.ok().flatten(),
+    let (ssid, bssid) = match (&sh.cfg.ssid_override, &sh.cfg.bssid_override) {
+        (Some(s), Some(b)) => (s.clone(), b.clone()),
+        (Some(s), None) => (s.clone(), None),
+        (None, Some(b)) => (None, b.clone()),
+        (None, None) if sh.cfg.light => (None, None),
+        (None, None) => tokio::task::spawn_blocking(|| (netwatch::current_ssid(), netwatch::current_bssid()))
+            .await
+            .unwrap_or((None, None)),
     };
     if sh.stopping.load(Ordering::SeqCst) {
         return bail("بسته شد");
@@ -581,6 +587,7 @@ async fn connect_once(sh: &Arc<Shared>, addr: &str) -> Result<(), Box<dyn std::e
             os: std::env::consts::OS.into(),
             app_ver: sh.cfg.app_ver.clone(),
             privileged: fw::is_admin(),
+            ssid,
             bssid,
             hwid: sh.hwid.clone(),
         },

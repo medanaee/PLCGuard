@@ -13,7 +13,7 @@ export interface Snapshot {
   configured: boolean; is_central: boolean; ta_id: string; ta_name: string; room_code: string; exam_name: string;
   phase: "pending" | "running" | "paused" | "ended" | ""; start_ms: number | null; end_ms: number | null; listen_port: number;
   allowlist: string[]; grace_s: number; presence_tolerance_s: number; silence_warn_s: number; heartbeat_s: number;
-  required_bssid: string | null;
+  required_ssid: string | null; required_bssid: string | null;
   roster_count: number; students: StudentRow[]; alerts: Alert[];
   peers: { ta_id: string; name: string; addr: string }[]; pending: { ta_id: string; name: string }[];
   files_visible: boolean; uploads_open: boolean; max_upload_mb: number;
