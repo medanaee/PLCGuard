@@ -395,7 +395,14 @@ async fn silence_goes_online_then_orange_then_red_and_the_limits_are_live() {
     central.start_exam().unwrap();
     wait_for("running", || a.state().phase == "running").await;
     a.inject_firewall_state(true);
-    wait_for("online", || central.snapshot().students.iter().any(|x| x.id == "810101234" && x.status == "online")).await;
+    wait_for("online", || {
+        if central.snapshot().students.iter().any(|x| x.id == "810101234" && x.status == "online") {
+            return true;
+        }
+        a.inject_firewall_state(true);
+        false
+    })
+    .await;
 
     // the network dies / the process is killed: no closing notice reaches anybody
     a.kill();
@@ -507,7 +514,14 @@ async fn pause_and_resume_exam_allows_closing_without_penalty() {
     central.start_exam().unwrap();
     wait_for("running", || a.state().phase == "running").await;
     a.inject_firewall_state(true);
-    wait_for("online", || central.snapshot().students.iter().any(|x| x.id == "810101234" && x.status == "online")).await;
+    wait_for("online", || {
+        if central.snapshot().students.iter().any(|x| x.id == "810101234" && x.status == "online") {
+            return true;
+        }
+        a.inject_firewall_state(true);
+        false
+    })
+    .await;
 
     // Non-central TA cannot pause
     assert!(ta2.pause_exam().is_err());
