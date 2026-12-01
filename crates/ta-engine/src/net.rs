@@ -126,6 +126,7 @@ pub fn start_udp_beacon(inn: &Arc<Inner>, ex: &Exam) {
 // ------------------------------------------------------------ student side
 
 async fn student_conn(inn: Arc<Inner>, s: TcpStream, cn: Nonce16, peer: SocketAddr) -> Result<(), E> {
+    let ep = inn.epoch.load(Ordering::Relaxed);
     let Some(ex) = inn.exam() else { return bail("no exam") };
     let (mut rd, mut wr) = s.into_split();
     let ta_nonce = Nonce16::random();
@@ -154,6 +155,9 @@ async fn student_conn(inn: Arc<Inner>, s: TcpStream, cn: Nonce16, peer: SocketAd
         return bail("replayed hello");
     }
 
+    if inn.epoch.load(Ordering::Relaxed) != ep {
+        return Ok(());
+    }
     let in_roster = inn.roster.lock().unwrap_or_else(|e| e.into_inner()).1.iter().any(|r| r.id == sid);
     let roster_empty = inn.roster.lock().unwrap_or_else(|e| e.into_inner()).1.is_empty();
     let verdict = |ok: bool, reason: &str| {

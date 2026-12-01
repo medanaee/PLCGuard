@@ -285,6 +285,11 @@ impl Shared {
                 if student_id == self.cfg.student_id && session == self.session {
                     if accepted {
                         self.ever_accepted.store(true, Ordering::SeqCst);
+                    } else if self.ever_accepted.load(Ordering::SeqCst)
+                        && self.tas.lock().unwrap_or_else(|e| e.into_inner()).values().any(|t| t.connected)
+                    {
+                        // Ignore late/stale rejection from a restarted TA while another TA still holds our live session.
+                        return;
                     }
                     self.update_ui(|u| {
                         u.accepted = accepted;

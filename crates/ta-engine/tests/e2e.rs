@@ -505,6 +505,7 @@ async fn wifi_ap_bssid_must_match_central_ta() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pause_and_resume_exam_allows_closing_without_penalty() {
     let (central, ta2, room, caddr) = two_tas("pause").await;
+    central.update_spec(vec!["elearn.ut.ac.ir".into()], 60, 10, 30).unwrap();
     central.set_roster("810101234,Ali").unwrap();
     wait_for("roster", || ta2.snapshot().roster_count == 1).await;
     let addrs = vec![caddr, format!("127.0.0.1:{}", ta2.port())];
@@ -549,10 +550,15 @@ async fn pause_and_resume_exam_allows_closing_without_penalty() {
     wait_for("reconnected", || a2.state().accepted && a2.state().phase == "running" && a2.state().tas.iter().filter(|t| t.connected).count() >= 2).await;
     a2.inject_firewall_state(true);
     wait_for("online again", || {
-        if central.snapshot().students.iter().any(|x| x.id == "810101234" && x.status == "online" && x.gaps_long == 0 && x.violations == 0) {
-            return true;
+        let snap = central.snapshot();
+        if let Some(x) = snap.students.iter().find(|x| x.id == "810101234") {
+            if x.status == "online" && x.gaps_long == 0 && x.violations == 0 {
+                return true;
+            }
+            if x.status == "nofw" {
+                a2.inject_firewall_state(true);
+            }
         }
-        a2.inject_firewall_state(true);
         false
     })
     .await;
