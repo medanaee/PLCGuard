@@ -1,5 +1,7 @@
 mod guard;
+pub mod files;
 pub mod fw;
+pub mod hwid;
 pub mod monitor;
 pub mod netwatch;
 pub mod offline;
@@ -36,6 +38,8 @@ pub struct StudentConfig {
     pub allow_vm: bool,
     /// Tests only: override the detected Wi-Fi AP BSSID.
     pub bssid_override: Option<Option<String>>,
+    /// Tests only: override the hardware fingerprint.
+    pub hwid_override: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Default)]
@@ -79,6 +83,14 @@ pub struct UiState {
     pub vpn: Vec<String>,
     /// AI assistants / coding agents currently running (empty = none).
     pub ai: Vec<String>,
+    /// File repository state (shared files only exposed when `files_visible` is true).
+    pub files_visible: bool,
+    pub uploads_open: bool,
+    pub max_upload_mb: u32,
+    pub shared_files: Vec<SharedFileMeta>,
+    pub my_uploads: Vec<UploadedFileMeta>,
+    pub dl_status: Option<files::TransferStatus>,
+    pub ul_status: Option<files::TransferStatus>,
 }
 
 type Sink = Arc<dyn Fn(UiState) + Send + Sync>;
@@ -95,6 +107,8 @@ struct Shared {
     exam_id: Mutex<Option<String>>,
     spec: Mutex<Option<ExamSpec>>,
     phase: Mutex<Phase>,
+    repo: Mutex<files::StudentRepo>,
+    hwid: String,
     outbox: Mutex<VecDeque<Envelope>>,
     tx: broadcast::Sender<Envelope>,
     tas: Mutex<HashMap<String, TaLink>>,
@@ -246,6 +260,20 @@ impl Shared {
                     });
                 }
             }
+            TaPayload::Repo { version, files_visible, uploads_open, max_upload_mb, files } => {
+                let mut cur = self.repo.lock().unwrap_or_else(|e| e.into_inner());
+                if version >= cur.version {
+                    let visible_files = if files_visible { files.clone() } else { vec![] };
+                    *cur = files::StudentRepo { version, files_visible, uploads_open, max_upload_mb, files };
+                    drop(cur);
+                    self.update_ui(|u| {
+                        u.files_visible = files_visible;
+                        u.uploads_open = uploads_open;
+                        u.max_upload_mb = max_upload_mb;
+                        u.shared_files = visible_files;
+                    });
+                }
+            }
             TaPayload::Roster { .. } => {}
         }
     }
@@ -268,6 +296,7 @@ impl StudentEngine {
         }
         let key = student_key(&cfg.room_code, &cfg.student_id);
         let (tx, _) = broadcast::channel(1024);
+        let hwid = cfg.hwid_override.clone().unwrap_or_else(|| if cfg.light { format!("light-{}", cfg.student_id) } else { hwid::machine_id() });
         let sh = Arc::new(Shared {
             key,
             sess: Identity::generate(),
@@ -279,6 +308,8 @@ impl StudentEngine {
             exam_id: Mutex::new(None),
             spec: Mutex::new(None),
             phase: Mutex::new(Phase::Pending),
+            repo: Mutex::new(files::StudentRepo::default()),
+            hwid,
             outbox: Mutex::new(VecDeque::new()),
             tx,
             tas: Mutex::new(HashMap::new()),
@@ -551,6 +582,7 @@ async fn connect_once(sh: &Arc<Shared>, addr: &str) -> Result<(), Box<dyn std::e
             app_ver: sh.cfg.app_ver.clone(),
             privileged: fw::is_admin(),
             bssid,
+            hwid: sh.hwid.clone(),
         },
         true,
     );

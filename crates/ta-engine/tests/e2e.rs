@@ -34,6 +34,7 @@ fn student(room: &str, id: &str, addrs: &[String], tag: &str) -> StudentEngine {
             light: false,
             allow_vm: true,
             bssid_override: None,
+            hwid_override: Some(format!("hw-{tag}-{id}")),
         },
         Arc::new(|_| {}),
     )
@@ -312,8 +313,8 @@ async fn closing_the_app_turns_the_row_red_and_reopening_clears_it() {
     .await;
     assert!(central.snapshot().alerts.iter().any(|x| x.kind == "closing"));
 
-    // opening it again clears the "closed" mark
-    let a2 = student(&room, "810101234", &addrs, "closing2");
+    // opening it again clears the "closed" mark (same laptop HWID)
+    let a2 = student(&room, "810101234", &addrs, "closing");
     wait_for("reopened", || a2.state().accepted).await;
     wait_for("no longer closed", || central.snapshot().students.iter().any(|x| x.id == "810101234" && x.status != "closed")).await;
     // the new session has not switched anything on yet: the old state must not be shown
@@ -354,7 +355,7 @@ async fn presence_needs_the_firewall_and_the_tolerance_is_live() {
     a.stop().await;
     wait_for("closed", || central.snapshot().students.iter().any(|x| x.id == "810101234" && x.status == "closed")).await;
     sleep(Duration::from_millis(500)).await;
-    let a2 = student(&room, "810101234", &addrs, "presence2");
+    let a2 = student(&room, "810101234", &addrs, "presence");
     wait_for("reopened", || a2.state().accepted).await;
     wait_for("nofw again", || central.snapshot().students.iter().any(|x| x.id == "810101234" && x.status == "nofw")).await;
     a2.inject_firewall_state(true);
@@ -467,6 +468,7 @@ async fn wifi_ap_bssid_must_match_central_ta() {
                 light: false,
                 allow_vm: true,
                 bssid_override: Some(bssid.map(String::from)),
+                hwid_override: Some(format!("hw-bssid-{id}")),
             },
             Arc::new(|_| {}),
         )
@@ -526,8 +528,117 @@ async fn pause_and_resume_exam_allows_closing_without_penalty() {
     // Central TA resumes the exam; student reopens without penalty
     central.resume_exam().unwrap();
     wait_for("resumed on TA2", || ta2.snapshot().phase == "running").await;
-    let a2 = student(&room, "810101234", &addrs, "pause2");
+    let a2 = student(&room, "810101234", &addrs, "pause");
     wait_for("reconnected", || a2.state().accepted && a2.state().phase == "running").await;
     a2.inject_firewall_state(true);
     wait_for("online again", || central.snapshot().students.iter().any(|x| x.id == "810101234" && x.status == "online" && x.gaps_long == 0 && x.violations == 0)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hwid_locks_student_to_laptop_for_exam_only() {
+    let (central, ta2, room, caddr) = two_tas("hwid").await;
+    central.set_roster("810101234,Ali\n810101235,Sara").unwrap();
+    wait_for("roster", || ta2.snapshot().roster_count == 2).await;
+    let addrs = vec![caddr.clone(), format!("127.0.0.1:{}", ta2.port())];
+
+    let make = |id: &str, hw: &str, tag: &str| {
+        StudentEngine::start(
+            StudentConfig {
+                room_code: room.clone(),
+                student_id: id.into(),
+                manual_addrs: addrs.clone(),
+                app_ver: "t".into(),
+                data_dir: dir(&format!("s-hw-{tag}-{id}")),
+                light: false,
+                allow_vm: true,
+                bssid_override: None,
+                hwid_override: Some(hw.into()),
+            },
+            Arc::new(|_| {}),
+        )
+        .unwrap()
+    };
+
+    // 1. First login binds 810101234 <-> laptop-A
+    let a1 = make("810101234", "laptop-A", "1");
+    wait_for("a1 accepted", || a1.state().accepted).await;
+    a1.stop().await;
+
+    // 2. Re-login from same laptop-A succeeds
+    let a2 = make("810101234", "laptop-A", "2");
+    wait_for("a2 accepted", || a2.state().accepted).await;
+    a2.stop().await;
+
+    // 3. Same student from a different laptop-B -> rejected
+    let other_laptop = make("810101234", "laptop-B", "3");
+    wait_for("other laptop rejected", || other_laptop.state().reject_reason.is_some()).await;
+    assert!(!other_laptop.state().accepted);
+    assert!(other_laptop.state().reject_reason.unwrap().contains("لپ‌تاپ"));
+
+    // 4. Another student trying to use laptop-A -> rejected
+    let other_student = make("810101235", "laptop-A", "4");
+    wait_for("other student on laptop-A rejected", || other_student.state().reject_reason.is_some()).await;
+    assert!(!other_student.state().accepted);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn file_repo_visibility_download_and_encrypted_upload_delete() {
+    let (central, ta2, room, caddr) = two_tas("files").await;
+    central.set_roster("810101234,Ali").unwrap();
+    wait_for("roster", || ta2.snapshot().roster_count == 1).await;
+    let st = student(&room, "810101234", &[caddr], "files");
+    wait_for("accepted", || st.state().accepted).await;
+
+    // 1. Add a shared file on central TA -> initially hidden
+    let work = dir("files-work");
+    std::fs::create_dir_all(&work).unwrap();
+    let src = work.join("exam.pdf");
+    let payload = b"PLCGuard exam statement content 1234567890".repeat(200);
+    std::fs::write(&src, &payload).unwrap();
+    let meta = central.add_shared_file("exam.pdf", &src).unwrap();
+    sleep(Duration::from_millis(400)).await;
+    assert!(!st.state().files_visible);
+    assert!(st.state().shared_files.is_empty());
+    assert!(st.download_file(&meta.id, &work.join("dl")).await.is_err());
+
+    // 2. Show files -> student sees metadata and downloads cleanly
+    central.set_files_visible(true).unwrap();
+    wait_for("student sees file", || st.state().files_visible && st.state().shared_files.len() == 1).await;
+    let saved = st.download_file(&meta.id, &work.join("dl")).await.unwrap();
+    assert_eq!(std::fs::read(&saved).unwrap(), payload);
+
+    // 3. Hide files again -> hidden and blocked
+    central.set_files_visible(false).unwrap();
+    wait_for("student files hidden", || !st.state().files_visible && st.state().shared_files.is_empty()).await;
+    assert!(st.download_file(&meta.id, &work.join("dl2")).await.is_err());
+
+    // 4. Uploads initially closed
+    let up_src = work.join("answer.zip");
+    let up_bytes = b"secret student solution payload!".repeat(100);
+    std::fs::write(&up_src, &up_bytes).unwrap();
+    assert!(st.upload_file("answer.zip", &up_src).await.is_err());
+
+    // 5. Open uploads with 1 MB limit -> reject >1 MB, accept valid file, decrypt on TA
+    central.set_max_upload_mb(1).unwrap();
+    central.set_uploads_open(true).unwrap();
+    wait_for("uploads open", || st.state().uploads_open && st.state().max_upload_mb == 1).await;
+
+    let big = work.join("huge.bin");
+    std::fs::write(&big, vec![0u8; 1024 * 1024 + 10]).unwrap();
+    assert!(st.upload_file("huge.bin", &big).await.is_err());
+
+    let uploaded = st.upload_file("answer.zip", &up_src).await.unwrap();
+    assert_eq!(st.state().my_uploads.len(), 1);
+    assert_eq!(central.snapshot().uploaded_files.len(), 1);
+
+    let exported = central.export_upload(&uploaded.id, &work.join("exp")).unwrap();
+    assert_eq!(std::fs::read(&exported).unwrap(), up_bytes);
+
+    // 6. Student deletes their upload and re-uploads
+    st.delete_upload(&uploaded.id).await.unwrap();
+    assert!(st.state().my_uploads.is_empty());
+    assert!(central.snapshot().uploaded_files.is_empty());
+    let reup = st.upload_file("answer.zip", &up_src).await.unwrap();
+    assert_eq!(central.snapshot().uploaded_files.len(), 1);
+    assert_ne!(reup.id, uploaded.id);
 }

@@ -7,13 +7,19 @@ export interface StudentRow {
   offline: boolean; offline_requested: boolean; has_offline_log: boolean;
 }
 export interface Alert { id: number; ts_ms: number; student_id: string; kind: string; text: string; level: "danger" | "warn" | "info"; domain: string }
+export interface SharedFileMeta { id: string; name: string; size: number; sha256: string }
+export interface UploadedFileMeta { id: string; student_id: string; name: string; size: number; ts_ms: number; sha256: string }
 export interface Snapshot {
   configured: boolean; is_central: boolean; ta_id: string; ta_name: string; room_code: string; exam_name: string;
   phase: "pending" | "running" | "paused" | "ended" | ""; start_ms: number | null; end_ms: number | null; listen_port: number;
   allowlist: string[]; grace_s: number; presence_tolerance_s: number; silence_warn_s: number; heartbeat_s: number;
   required_bssid: string | null;
   roster_count: number; students: StudentRow[]; alerts: Alert[];
-  peers: { ta_id: string; name: string; addr: string }[]; pending: { ta_id: string; name: string }[]; now_ms: number;
+  peers: { ta_id: string; name: string; addr: string }[]; pending: { ta_id: string; name: string }[];
+  files_visible: boolean; uploads_open: boolean; max_upload_mb: number;
+  shared_files: SharedFileMeta[]; uploaded_files: UploadedFileMeta[];
+  dl_queued: number; ul_queued: number;
+  now_ms: number;
 }
 
 export interface EventView { ts_ms: number; kind: string; process: string; detail: string; ms: number; ok: boolean | null }

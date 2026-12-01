@@ -120,6 +120,65 @@ fn add_peer(st: State<'_, App>, addr: String) {
     st.eng.add_peer(&with_port(&addr))
 }
 
+#[tauri::command]
+fn stage_file_chunk(id: String, chunk: Vec<u8>, reset: bool) -> Result<String, String> {
+    use std::io::Write;
+    let safe_id: String = id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
+    if safe_id.is_empty() {
+        return Err("شناسه نامعتبر".into());
+    }
+    let path = std::env::temp_dir().join(format!("plcguard-ta-stage-{safe_id}"));
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(reset)
+        .append(!reset)
+        .open(&path)
+        .map_err(|e| e.to_string())?;
+    f.write_all(&chunk).map_err(|e| e.to_string())?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+fn add_shared_file(st: State<'_, App>, name: String, path: String) -> Result<plcguard_core::protocol::SharedFileMeta, String> {
+    let p = std::path::PathBuf::from(&path);
+    let res = st.eng.add_shared_file(&name, &p);
+    let _ = std::fs::remove_file(&p);
+    res
+}
+
+#[tauri::command]
+fn remove_shared_file(st: State<'_, App>, file_id: String) -> Result<(), String> {
+    st.eng.remove_shared_file(&file_id)
+}
+
+#[tauri::command]
+fn set_files_visible(st: State<'_, App>, visible: bool) -> Result<(), String> {
+    st.eng.set_files_visible(visible)
+}
+
+#[tauri::command]
+fn set_uploads_open(st: State<'_, App>, open: bool) -> Result<(), String> {
+    st.eng.set_uploads_open(open)
+}
+
+#[tauri::command]
+fn set_max_upload_mb(st: State<'_, App>, max_mb: u32) -> Result<(), String> {
+    st.eng.set_max_upload_mb(max_mb)
+}
+
+#[tauri::command]
+fn export_upload(app: AppHandle, st: State<'_, App>, file_id: String) -> Result<String, String> {
+    let dir = app.path().document_dir().map_err(|e| e.to_string())?.join("PLCGuard").join("uploads");
+    st.eng.export_upload(&file_id, &dir)
+}
+
+#[tauri::command]
+fn export_all_uploads(app: AppHandle, st: State<'_, App>) -> Result<(usize, String), String> {
+    let dir = app.path().document_dir().map_err(|e| e.to_string())?.join("PLCGuard").join("uploads");
+    st.eng.export_all_uploads(&dir)
+}
+
 /// Writes a CSV into the user's Documents/PLCGuard folder and returns its path.
 #[tauri::command]
 fn save_export(app: AppHandle, st: State<'_, App>, kind: String) -> Result<String, String> {
@@ -157,7 +216,8 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            get_snapshot, default_allowlist, save_default_allowlist, student_detail, grant_offline, save_offline_log, create_exam, join_exam, decide_join, update_spec, refresh_required_bssid, set_roster, start_exam, pause_exam, resume_exam, end_exam, clear_overlay, add_peer, reset_exam, save_export
+            get_snapshot, default_allowlist, save_default_allowlist, student_detail, grant_offline, save_offline_log, create_exam, join_exam, decide_join, update_spec, refresh_required_bssid, set_roster, start_exam, pause_exam, resume_exam, end_exam, clear_overlay, add_peer, reset_exam, save_export,
+            stage_file_chunk, add_shared_file, remove_shared_file, set_files_visible, set_uploads_open, set_max_upload_mb, export_upload, export_all_uploads
         ])
         .run(tauri::generate_context!())
         .expect("error while running PLCGuard TA");

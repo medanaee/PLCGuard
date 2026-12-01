@@ -1,4 +1,5 @@
 mod extras;
+mod files;
 mod net;
 mod store;
 
@@ -168,6 +169,13 @@ pub struct Snapshot {
     pub alerts: Vec<Alert>,
     pub peers: Vec<PeerRow>,
     pub pending: Vec<PendingRow>,
+    pub files_visible: bool,
+    pub uploads_open: bool,
+    pub max_upload_mb: u32,
+    pub shared_files: Vec<SharedFileMeta>,
+    pub uploaded_files: Vec<UploadedFileMeta>,
+    pub dl_queued: usize,
+    pub ul_queued: usize,
     pub now_ms: i64,
 }
 
@@ -196,6 +204,12 @@ pub(crate) struct Inner {
     pub spec: Mutex<Option<(ExamSpec, Authored)>>,
     pub roster: Mutex<(u64, Vec<RosterEntry>, Option<Authored>)>,
     pub state: Mutex<StateRec>,
+    pub repo: Mutex<files::RepoState>,
+    pub uploads: Mutex<Vec<UploadedFileMeta>>,
+    pub dl_queue: files::TransferQueue,
+    pub ul_queue: files::TransferQueue,
+    pub hwid_by_student: Mutex<HashMap<String, String>>,
+    pub student_by_hwid: Mutex<HashMap<String, String>>,
     pub sessions: Mutex<HashMap<String, StudentRt>>,
     pub alerts: Mutex<VecDeque<Alert>>,
     pub alert_id: AtomicU64,
@@ -393,6 +407,15 @@ impl Inner {
             "hello" => {
                 rt.firewall = None;
                 rt.selftest = None;
+            }
+            "hwid_bind" => {
+                drop(s);
+                if let Some(hwid) = r.data.get("hwid").and_then(|v| v.as_str()).filter(|h| !h.is_empty()) {
+                    let mut hs = self.hwid_by_student.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut sh = self.student_by_hwid.lock().unwrap_or_else(|e| e.into_inner());
+                    hs.entry(r.student_id.clone()).or_insert_with(|| hwid.to_string());
+                    sh.entry(hwid.to_string()).or_insert_with(|| r.student_id.clone());
+                }
             }
             _ => {}
         }
@@ -599,6 +622,16 @@ impl Inner {
                 self.synced_event(&student_id, "offline_grant", serde_json::json!({ "allow": allow }));
                 true
             }
+            TaPayload::Repo { version, files_visible, uploads_open, max_upload_mb, files } => {
+                let mut cur = self.repo.lock().unwrap_or_else(|e| e.into_inner());
+                if version > cur.version {
+                    self.store.lock().unwrap_or_else(|e| e.into_inner()).kv_set("repo", &serde_json::to_string(a).unwrap());
+                    *cur = files::RepoState { version, files_visible, uploads_open, max_upload_mb, files, auth: Some(a.clone()) };
+                    true
+                } else {
+                    false
+                }
+            }
             TaPayload::Verdict { .. } => false,
         };
         if changed {
@@ -695,6 +728,7 @@ impl Inner {
             })
             .collect();
 
+        let repo = self.repo.lock().unwrap_or_else(|e| e.into_inner()).clone();
         Snapshot {
             configured: true,
             is_central: ex.is_central,
@@ -723,6 +757,13 @@ impl Inner {
             alerts: self.alerts.lock().unwrap_or_else(|e| e.into_inner()).iter().rev().take(200).cloned().collect(),
             peers: self.peers.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect(),
             pending: self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(id, p)| PendingRow { ta_id: id.clone(), name: p.name.clone() }).collect(),
+            files_visible: repo.files_visible,
+            uploads_open: repo.uploads_open,
+            max_upload_mb: repo.max_upload_mb,
+            shared_files: repo.files,
+            uploaded_files: self.uploads.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            dl_queued: self.dl_queue.queued_count(),
+            ul_queued: self.ul_queue.queued_count(),
             now_ms: now,
         }
     }
@@ -790,6 +831,12 @@ impl TaEngine {
             spec: Mutex::new(None),
             roster: Mutex::new((0, vec![], None)),
             state: Mutex::new(StateRec { version: 0, phase: Phase::Pending, start_ms: None, end_ms: None, paused_ms: 0, pause_start_ms: None, resumed_ms: 0, auth: None }),
+            repo: Mutex::new(files::RepoState::default()),
+            uploads: Mutex::new(vec![]),
+            dl_queue: files::TransferQueue::new(files::MAX_CONCURRENT_DOWNLOADS),
+            ul_queue: files::TransferQueue::new(files::MAX_CONCURRENT_UPLOADS),
+            hwid_by_student: Mutex::new(HashMap::new()),
+            student_by_hwid: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             alerts: Mutex::new(VecDeque::new()),
             alert_id: AtomicU64::new(0),
@@ -842,12 +889,13 @@ impl TaEngine {
         };
         if let Some(ex) = restored {
             *inn.exam.lock().unwrap_or_else(|e| e.into_inner()) = Some(ex.clone());
-            for key in ["spec", "roster", "state"] {
+            for key in ["spec", "roster", "state", "repo"] {
                 let a = inn.store.lock().unwrap_or_else(|e| e.into_inner()).kv_get(key).and_then(|s| serde_json::from_str::<Authored>(&s).ok());
                 if let Some(a) = a {
                     inn.accept_authored(&a);
                 }
             }
+            files::restore_uploads(&inn);
             let evs = inn.store.lock().unwrap_or_else(|e| e.into_inner()).all_events();
             for e in evs {
                 inn.apply_effects(&e, false);
@@ -1026,6 +1074,10 @@ impl TaEngine {
         *i.spec.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *i.roster.lock().unwrap_or_else(|e| e.into_inner()) = (0, vec![], None);
         *i.state.lock().unwrap_or_else(|e| e.into_inner()) = StateRec { version: 0, phase: Phase::Pending, start_ms: None, end_ms: None, paused_ms: 0, pause_start_ms: None, resumed_ms: 0, auth: None };
+        *i.repo.lock().unwrap_or_else(|e| e.into_inner()) = files::RepoState::default();
+        i.hwid_by_student.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        i.student_by_hwid.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        files::wipe_files(i);
         i.sessions.lock().unwrap_or_else(|e| e.into_inner()).clear();
         i.alerts.lock().unwrap_or_else(|e| e.into_inner()).clear();
         i.peers.lock().unwrap_or_else(|e| e.into_inner()).clear();

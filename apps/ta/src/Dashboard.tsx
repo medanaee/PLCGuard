@@ -6,6 +6,7 @@ import { AlertTriangle, Copy, Download, Eraser, Pause, Play, Square, Users } fro
 import { Badge, Button, Card, CardContent, CardHeader, CardTitle, Input, Label, Textarea, cn } from "@plcguard/ui";
 import { Settings } from "./Settings";
 import { Defaults } from "./Defaults";
+import { Files } from "./Files";
 import { StudentPage } from "./StudentPage";
 import { useStore, type Alert, type Snapshot, type StudentRow } from "./store";
 
@@ -290,12 +291,13 @@ function Alerts({ s, onOpen }: { s: Snapshot; onOpen: (id: string) => void }) {
 
 export function Dashboard() {
   const s = useStore((x) => x.snap)!;
-  const [tab, setTab] = useState<"students" | "alerts" | "settings" | "defaults">("students");
+  const [tab, setTab] = useState<"students" | "alerts" | "files" | "settings" | "defaults">("students");
   const [open, setOpen] = useState<string | null>(null);
   useAlertSound(s.alerts);
   const tabs = [
     ["students", "دانشجوها"],
     ["alerts", `هشدارها (${s.alerts.length})`],
+    ["files", `فایل‌ها (${s.shared_files.length}/${s.uploaded_files.length})`],
     ["settings", "تنظیمات"],
     ["defaults", "پیش‌فرض‌ها"],
   ] as const;
@@ -319,6 +321,7 @@ export function Dashboard() {
           <>
             {tab === "students" && <Students s={s} onOpen={setOpen} />}
             {tab === "alerts" && <Alerts s={s} onOpen={setOpen} />}
+            {tab === "files" && <Files s={s} />}
             {tab === "settings" && <Settings s={s} />}
             {tab === "defaults" && <Defaults />}
           </>

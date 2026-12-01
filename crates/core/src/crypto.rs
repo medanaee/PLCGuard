@@ -192,6 +192,29 @@ pub fn open(key: &[u8; 32], aad: &[u8], nonce: &Nonce12, ct: &[u8]) -> Result<Ve
         .map_err(|_| CryptoError::Decrypt)
 }
 
+/// Derives a 32-byte subkey using HKDF-SHA256.
+pub fn derive_key(base: &[u8; 32], salt: &[u8], info: &[u8]) -> [u8; 32] {
+    let hk = Hkdf::<Sha256>::new(Some(salt), base);
+    let mut out = [0u8; 32];
+    hk.expand(info, &mut out).expect("32 bytes is valid");
+    out
+}
+
+/// Keyed 16-byte authentication tag (HKDF-SHA256) used to authenticate lightweight file requests.
+pub fn mac_tag(key: &[u8; 32], ctx: &str, msg: &[u8]) -> HexBytes {
+    let mut h = Sha256::new();
+    h.update(key);
+    h.update(b"\0");
+    h.update(ctx.as_bytes());
+    h.update(b"\0");
+    h.update(msg);
+    HexBytes(h.finalize()[..16].to_vec())
+}
+
+pub fn sha256_hex(data: &[u8]) -> String {
+    HEXLOWER.encode(&Sha256::digest(data))
+}
+
 impl Identity {
     /// Generate a root key whose room code starts with `prefix` (at most 4 letters A-Z / digits 2-7).
     /// The remaining characters stay a fingerprint of the key, so the code still proves the TA's identity.

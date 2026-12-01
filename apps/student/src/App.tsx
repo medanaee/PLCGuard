@@ -1,9 +1,9 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { QueryClient, QueryClientProvider, useMutation, useQuery } from "@tanstack/react-query";
 import { Badge, Button, Card, CardContent, CardHeader, CardTitle, Input, Label, cn } from "@plcguard/ui";
-import { Lock, ShieldAlert, ShieldCheck, Wifi, WifiOff, XCircle } from "lucide-react";
+import { Download, Lock, ShieldAlert, ShieldCheck, Trash2, Upload, Wifi, WifiOff, XCircle } from "lucide-react";
 import { useStore, type UiState } from "./store";
 
 const qc = new QueryClient();
@@ -332,6 +332,171 @@ function OfflineCard({ s }: { s: UiState }) {
   );
 }
 
+// ------------------------------------------------------------------ files
+
+const STAGE_CHUNK = 512 * 1024;
+
+function fmtSize(n: number) {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+async function stageStudentFile(file: File): Promise<string> {
+  const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  let stagedPath = "";
+  let offset = 0;
+  let first = true;
+  if (file.size === 0) {
+    return invoke<string>("stage_file_chunk", { id, chunk: [], reset: true });
+  }
+  while (offset < file.size) {
+    const slice = file.slice(offset, offset + STAGE_CHUNK);
+    const bytes = Array.from(new Uint8Array(await slice.arrayBuffer()));
+    stagedPath = await invoke<string>("stage_file_chunk", { id, chunk: bytes, reset: first });
+    first = false;
+    offset += STAGE_CHUNK;
+  }
+  return stagedPath;
+}
+
+function FilesCards({ s }: { s: UiState }) {
+  const [dlBusy, setDlBusy] = useState<string | null>(null);
+  const [ulBusy, setUlBusy] = useState(false);
+  const [ulErr, setUlErr] = useState<string | null>(null);
+  const [dlErr, setDlErr] = useState<string | null>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
+  const fetchedRef = useRef(false);
+
+  useEffect(() => {
+    if (s.accepted && !fetchedRef.current) {
+      fetchedRef.current = true;
+      invoke("refresh_my_uploads").catch(() => {});
+    }
+  }, [s.accepted]);
+
+  const onDownload = async (fileId: string) => {
+    setDlBusy(fileId);
+    setDlErr(null);
+    try {
+      await invoke<string>("download_file", { fileId });
+    } catch (e) {
+      setDlErr(String(e));
+    }
+    setDlBusy(null);
+  };
+
+  const onPickUpload = async (list: FileList | null) => {
+    const f = list?.[0];
+    if (!f) return;
+    setUlErr(null);
+    const maxMb = s.max_upload_mb || 20;
+    if (f.size > maxMb * 1024 * 1024) {
+      setUlErr(`حجم فایل (${fmtSize(f.size)}) بیشتر از سقف مجاز (${maxMb} مگابایت) است.`);
+      if (fileRef.current) fileRef.current.value = "";
+      return;
+    }
+    setUlBusy(true);
+    try {
+      const path = await stageStudentFile(f);
+      await invoke("upload_file", { name: f.name, path });
+    } catch (e) {
+      setUlErr(String(e));
+    }
+    if (fileRef.current) fileRef.current.value = "";
+    setUlBusy(false);
+  };
+
+  const onDeleteUpload = async (fileId: string) => {
+    setUlErr(null);
+    try {
+      await invoke("delete_upload", { fileId });
+    } catch (e) {
+      setUlErr(String(e));
+    }
+  };
+
+  if (!s.accepted) return null;
+  const showDownloads = s.files_visible && (s.shared_files?.length ?? 0) > 0;
+  const showUploads = s.uploads_open || (s.my_uploads?.length ?? 0) > 0;
+  if (!showDownloads && !showUploads) return null;
+
+  return (
+    <>
+      {showDownloads && (
+        <Card>
+          <CardHeader>
+            <CardTitle>فایل‌های آزمون (دانلود)</CardTitle>
+            <Badge tone="info">{s.shared_files.length} فایل</Badge>
+          </CardHeader>
+          <CardContent className="space-y-2 text-xs">
+            <div className="divide-y rounded border">
+              {s.shared_files.map((f) => (
+                <div key={f.id} className="flex items-center gap-2 px-2.5 py-1.5">
+                  <span className="min-w-0 flex-1 truncate font-medium" dir="ltr" title={f.name}>{f.name}</span>
+                  <span className="num text-muted-foreground">{fmtSize(f.size)}</span>
+                  <Button size="sm" variant="outline" disabled={dlBusy !== null} onClick={() => onDownload(f.id)}>
+                    <Download className="size-3.5" /> {dlBusy === f.id ? "…" : "دانلود"}
+                  </Button>
+                </div>
+              ))}
+            </div>
+            {s.dl_status && (
+              <p className={cn("num rounded p-2", s.dl_status.phase === "error" ? "bg-danger/10 text-danger" : s.dl_status.phase === "done" ? "bg-ok/10 text-ok" : "bg-muted text-muted-foreground")}>
+                {s.dl_status.name}: {s.dl_status.detail}
+              </p>
+            )}
+            {dlErr && <p className="text-danger">{dlErr}</p>}
+          </CardContent>
+        </Card>
+      )}
+
+      {showUploads && (
+        <Card>
+          <CardHeader>
+            <CardTitle>آپلود فایل (رمزنگاری‌شده)</CardTitle>
+            <Badge tone={s.uploads_open ? "ok" : "neutral"}>{s.uploads_open ? "باز" : "بسته"}</Badge>
+          </CardHeader>
+          <CardContent className="space-y-2 text-xs">
+            <p className="text-muted-foreground">
+              فایل شما به‌صورت رمزنگاری‌شده فقط برای TA ارسال می‌شود. سقف حجم هر فایل: <b className="num">{s.max_upload_mb || 20} MB</b>
+            </p>
+            {s.uploads_open && (
+              <div>
+                <input ref={fileRef} type="file" className="hidden" onChange={(e) => onPickUpload(e.target.files)} />
+                <Button className="w-full" size="sm" disabled={ulBusy} onClick={() => fileRef.current?.click()}>
+                  <Upload className="size-3.5" /> {ulBusy ? "در حال ارسال…" : "انتخاب و آپلود فایل"}
+                </Button>
+              </div>
+            )}
+            {s.ul_status && (
+              <p className={cn("num rounded p-2", s.ul_status.phase === "error" ? "bg-danger/10 text-danger" : s.ul_status.phase === "done" ? "bg-ok/10 text-ok" : s.ul_status.phase === "queued" ? "bg-warn/10 text-warn" : "bg-muted text-muted-foreground")}>
+                {s.ul_status.name}: {s.ul_status.detail}
+              </p>
+            )}
+            {ulErr && <p className="rounded bg-danger/10 p-2 text-danger">{ulErr}</p>}
+            {(s.my_uploads?.length ?? 0) > 0 && (
+              <div className="divide-y rounded border">
+                {s.my_uploads.map((u) => (
+                  <div key={u.id} className="flex items-center gap-2 px-2.5 py-1.5">
+                    <span className="min-w-0 flex-1 truncate" dir="ltr" title={u.name}>{u.name}</span>
+                    <span className="num text-muted-foreground">{fmtSize(u.size)}</span>
+                    {s.uploads_open && (
+                      <Button size="sm" variant="outline" onClick={() => onDeleteUpload(u.id)} title="حذف و آپلود مجدد">
+                        <Trash2 className="size-3.5 text-danger" />
+                      </Button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </CardContent>
+        </Card>
+      )}
+    </>
+  );
+}
+
 // ------------------------------------------------------------------- status
 
 function Status({ s }: { s: UiState }) {
@@ -369,6 +534,7 @@ function Status({ s }: { s: UiState }) {
 
       {!s.finished && s.phase !== "paused" && !s.offline_active && !s.offline_log_path && <FirewallCard s={s} />}
       {!s.finished && s.phase !== "paused" && <OfflineCard s={s} />}
+      {!s.finished && <FilesCards s={s} />}
 
       <Card>
         <CardHeader>

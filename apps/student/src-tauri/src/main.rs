@@ -190,6 +190,52 @@ fn finish_offline(st: State<'_, App>) -> Result<String, String> {
     engine(&st)?.finish_offline()
 }
 
+#[tauri::command]
+fn stage_file_chunk(id: String, chunk: Vec<u8>, reset: bool) -> Result<String, String> {
+    use std::io::Write;
+    let safe_id: String = id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
+    if safe_id.is_empty() {
+        return Err("شناسه نامعتبر".into());
+    }
+    let path = std::env::temp_dir().join(format!("plcguard-st-stage-{safe_id}"));
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(reset)
+        .append(!reset)
+        .open(&path)
+        .map_err(|e| e.to_string())?;
+    f.write_all(&chunk).map_err(|e| e.to_string())?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+async fn download_file(app: AppHandle, st: State<'_, App>, file_id: String) -> Result<String, String> {
+    let eng = engine(&st)?;
+    let base = app.path().download_dir().or_else(|_| app.path().document_dir()).map_err(|e| e.to_string())?;
+    let dir = base.join("PLCGuard");
+    eng.download_file(&file_id, &dir).await
+}
+
+#[tauri::command]
+async fn upload_file(st: State<'_, App>, name: String, path: String) -> Result<plcguard_core::protocol::UploadedFileMeta, String> {
+    let eng = engine(&st)?;
+    let p = std::path::PathBuf::from(&path);
+    let res = eng.upload_file(&name, &p).await;
+    let _ = std::fs::remove_file(&p);
+    res
+}
+
+#[tauri::command]
+async fn delete_upload(st: State<'_, App>, file_id: String) -> Result<(), String> {
+    engine(&st)?.delete_upload(&file_id).await
+}
+
+#[tauri::command]
+async fn refresh_my_uploads(st: State<'_, App>) -> Result<Vec<plcguard_core::protocol::UploadedFileMeta>, String> {
+    engine(&st)?.refresh_my_uploads().await
+}
+
 /// Restart this app with administrator/root rights (needed for precise packet capture).
 #[tauri::command]
 async fn relaunch_elevated(app: AppHandle, st: State<'_, App>) -> Result<(), String> {
@@ -240,7 +286,7 @@ fn main() {
     }
     tauri::Builder::default()
         .manage(App::default())
-        .invoke_handler(tauri::generate_handler![start_session, get_state, relaunch_elevated, vpn_status, close_unauthorized, enable_firewall, run_selftest, request_offline, start_offline, finish_offline])
+        .invoke_handler(tauri::generate_handler![start_session, get_state, relaunch_elevated, vpn_status, close_unauthorized, enable_firewall, run_selftest, request_offline, start_offline, finish_offline, stage_file_chunk, download_file, upload_file, delete_upload, refresh_my_uploads])
         .on_window_event(|window, event| {
             if window.label() != "main" {
                 return;

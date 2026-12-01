@@ -1,6 +1,9 @@
 import { create } from "zustand";
 
 export interface TaLink { addr: string; name: string; connected: boolean; error: string | null }
+export interface SharedFileMeta { id: string; name: string; size: number; sha256: string }
+export interface UploadedFileMeta { id: string; student_id: string; name: string; size: number; ts_ms: number; sha256: string }
+export interface TransferStatus { name: string; phase: string; queue_pos: number; pct: number; detail: string }
 export interface UiState {
   phase: "waiting" | "pending" | "running" | "paused" | "ended";
   exam_name: string;
@@ -26,6 +29,13 @@ export interface UiState {
   selftest_detail: string | null;
   vpn: string[];
   ai: string[];
+  files_visible: boolean;
+  uploads_open: boolean;
+  max_upload_mb: number;
+  shared_files: SharedFileMeta[];
+  my_uploads: UploadedFileMeta[];
+  dl_status: TransferStatus | null;
+  ul_status: TransferStatus | null;
 }
 
 interface Store {

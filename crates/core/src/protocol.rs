@@ -210,6 +210,24 @@ pub enum Phase {
     Ended,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct SharedFileMeta {
+    pub id: String,
+    pub name: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct UploadedFileMeta {
+    pub id: String,
+    pub student_id: String,
+    pub name: String,
+    pub size: u64,
+    pub ts_ms: i64,
+    pub sha256: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum TaPayload {
@@ -225,6 +243,14 @@ pub enum TaPayload {
         #[serde(default)]
         pause_start_ms: Option<i64>,
     },
+    /// File repository state (metadata only – never sends file bytes until a student downloads).
+    Repo {
+        version: u64,
+        files_visible: bool,
+        uploads_open: bool,
+        max_upload_mb: u32,
+        files: Vec<SharedFileMeta>,
+    },
     /// Remote close of the red overlay. `student_id = None` clears everyone.
     ClearOverlay { cmd_id: String, student_id: Option<String>, ts_ms: i64 },
     /// A TA lets one student run in offline mode (or withdraws it).
@@ -234,7 +260,7 @@ pub enum TaPayload {
 }
 impl TaPayload {
     pub fn root_only(&self) -> bool {
-        matches!(self, TaPayload::Spec(_) | TaPayload::Roster { .. } | TaPayload::State { .. })
+        matches!(self, TaPayload::Spec(_) | TaPayload::Roster { .. } | TaPayload::State { .. } | TaPayload::Repo { .. })
     }
 }
 
@@ -299,6 +325,9 @@ pub enum StudentMsg {
         /// Current Wi-Fi Access Point BSSID of the student machine, if connected to Wi-Fi.
         #[serde(default)]
         bssid: Option<String>,
+        /// Stable hardware fingerprint of the student machine (locked per exam).
+        #[serde(default)]
+        hwid: String,
     },
     Heartbeat { connections: u32 },
     Violation {
@@ -384,6 +413,21 @@ pub enum Frame {
     JoinPending,
     JoinGranted { root: PubKey, exam_id: String, cert: Signed },
     JoinDenied,
+    // ---- File repository (downloads & encrypted student uploads)
+    FileDownloadReq { student_id: String, file_id: String, auth_tag: HexBytes },
+    QueueStatus { position: u32 },
+    FileDownloadReady { size: u64, sha256: String },
+    FileChunk { seq: u32, data: HexBytes },
+    FileDone { sha256: String },
+    FileUploadReq { student_id: String, name: String, size: u64, upload_nonce: Nonce16, auth_tag: HexBytes },
+    FileUploadReady,
+    FileUploadChunk { seq: u32, nonce: Nonce12, ct: HexBytes },
+    FileUploadDone,
+    FileUploadOk { file: UploadedFileMeta },
+    FileDeleteReq { student_id: String, file_id: String, auth_tag: HexBytes },
+    FileDeleteOk,
+    MyUploadsReq { student_id: String, auth_tag: HexBytes },
+    MyUploads { files: Vec<UploadedFileMeta> },
 }
 
 /// Bytes a TA signs to prove it owns its key for this connection.

@@ -45,6 +45,12 @@ async fn handle_incoming(inn: Arc<Inner>, mut s: TcpStream, peer: SocketAddr) ->
         Frame::StudentHello { client_nonce } => student_conn(inn, s, client_nonce, peer).await,
         f @ Frame::PeerHello { .. } => peer_conn(inn, s, Some(f), peer.to_string()).await,
         Frame::JoinRequest { ta_id, name, pubkey } => join_handler(inn, s, ta_id, name, pubkey).await,
+        Frame::FileDownloadReq { student_id, file_id, auth_tag } => crate::files::handle_download(inn, s, student_id, file_id, auth_tag).await,
+        Frame::FileUploadReq { student_id, name, size, upload_nonce, auth_tag } => {
+            crate::files::handle_upload(inn, s, student_id, name, size, upload_nonce, auth_tag).await
+        }
+        Frame::FileDeleteReq { student_id, file_id, auth_tag } => crate::files::handle_delete_upload(inn, s, student_id, file_id, auth_tag).await,
+        Frame::MyUploadsReq { student_id, auth_tag } => crate::files::handle_my_uploads(inn, s, student_id, auth_tag).await,
         _ => Ok(()),
     }
 }
@@ -105,8 +111,8 @@ async fn student_conn(inn: Arc<Inner>, s: TcpStream, cn: Nonce16, peer: SocketAd
     }
     let key = student_key(&ex.room, &sid);
     let msg = hello.decrypt(&key)?;
-    let (host, os, nonce_ok, precise, student_bssid) = match msg {
-        StudentMsg::Hello { ta_nonce: n, host, os, privileged, bssid, .. } => (host, os, n == ta_nonce, privileged, bssid),
+    let (host, os, nonce_ok, precise, student_bssid, student_hwid) = match msg {
+        StudentMsg::Hello { ta_nonce: n, host, os, privileged, bssid, hwid, .. } => (host, os, n == ta_nonce, privileged, bssid, hwid),
         _ => return bail("expected hello"),
     };
     let Some(spub) = hello.session_pub else { return bail("no session key") };
@@ -150,6 +156,39 @@ async fn student_conn(inn: Arc<Inner>, s: TcpStream, cn: Nonce16, peer: SocketAd
                 "warn",
             );
             return Ok(());
+        }
+    }
+
+    // Enforce per-exam 1-to-1 lock between student_id and hardware ID (hwid).
+    if !student_hwid.is_empty() {
+        let mut need_bind = false;
+        let conflict: Option<String> = {
+            let hs = inn.hwid_by_student.lock().unwrap_or_else(|e| e.into_inner());
+            let sh = inn.student_by_hwid.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(bound_hw) = hs.get(&sid) {
+                if bound_hw != &student_hwid {
+                    Some("این شماره دانشجویی در این آزمون روی لپ‌تاپ دیگری قفل شده است".into())
+                } else {
+                    None
+                }
+            } else if let Some(other_sid) = sh.get(&student_hwid) {
+                if other_sid != &sid {
+                    Some(format!("این لپ‌تاپ در این آزمون به شماره دانشجویی دیگری ({other_sid}) قفل شده است"))
+                } else {
+                    None
+                }
+            } else {
+                need_bind = true;
+                None
+            }
+        };
+        if let Some(why) = conflict {
+            write_frame(&mut wr, &verdict(false, &why)).await?;
+            inn.alert(&sid, "hwid_mismatch", format!("{why} ({host})"), "danger");
+            return Ok(());
+        }
+        if need_bind {
+            inn.synced_event(&sid, "hwid_bind", serde_json::json!({ "hwid": student_hwid }));
         }
     }
 
@@ -214,7 +253,8 @@ async fn student_conn(inn: Arc<Inner>, s: TcpStream, cn: Nonce16, peer: SocketAd
     write_frame(&mut wr, &verdict(true, "")).await?;
     let spec_a = inn.spec.lock().unwrap_or_else(|e| e.into_inner()).clone().map(|(_, a)| a);
     let state_a = inn.state.lock().unwrap_or_else(|e| e.into_inner()).auth.clone();
-    for a in spec_a.into_iter().chain(state_a) {
+    let repo_a = inn.repo.lock().unwrap_or_else(|e| e.into_inner()).auth.clone();
+    for a in spec_a.into_iter().chain(state_a).chain(repo_a) {
         write_frame(&mut wr, &Frame::Auth(a)).await?;
     }
 
@@ -412,6 +452,8 @@ async fn peer_conn(inn: Arc<Inner>, mut s: TcpStream, first: Option<Frame>, addr
         stored.extend(ra);
         let ta = inn.state.lock().unwrap_or_else(|e| e.into_inner()).auth.clone();
         stored.extend(ta);
+        let rep = inn.repo.lock().unwrap_or_else(|e| e.into_inner()).auth.clone();
+        stored.extend(rep);
         for a in stored {
             write_frame(&mut wr, &Frame::Auth(a)).await?;
         }

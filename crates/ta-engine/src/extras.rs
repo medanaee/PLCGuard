@@ -51,6 +51,16 @@ impl TaEngine {
         };
         self.publish(&ex, TaPayload::Spec(spec));
         self.publish(&ex, TaPayload::State { version: 1, phase: Phase::Pending, start_ms: None, end_ms: None, paused_ms: 0, pause_start_ms: None });
+        self.publish(
+            &ex,
+            TaPayload::Repo {
+                version: 1,
+                files_visible: false,
+                uploads_open: false,
+                max_upload_mb: crate::files::DEFAULT_MAX_UPLOAD_MB,
+                files: vec![],
+            },
+        );
         let room = ex.room.clone();
         self.inn.activate(ex);
         Ok(room)
