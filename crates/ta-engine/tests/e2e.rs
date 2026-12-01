@@ -670,6 +670,7 @@ async fn file_repo_visibility_download_and_encrypted_upload_delete() {
     let full_bytes = std::fs::read(&full_zip).unwrap();
     assert_eq!(&full_bytes[..4], b"PK\x03\x04");
     let full_str = String::from_utf8_lossy(&full_bytes);
+    assert!(full_str.contains("index.html"));
     assert!(full_str.contains("810101234-Ali/Uploads/answer.zip"));
     assert!(full_str.contains("810101234-Ali/report.txt"));
     assert!(full_str.contains("810101234-Ali/report.html"));
@@ -678,6 +679,7 @@ async fn file_repo_visibility_download_and_encrypted_upload_delete() {
     let rep_zip = work.join("reports.zip");
     central.export_reports_zip(&rep_zip).unwrap();
     let rep_str = String::from_utf8_lossy(&std::fs::read(&rep_zip).unwrap()).into_owned();
+    assert!(rep_str.contains("index.html"));
     assert!(rep_str.contains("810101234-Ali/report.html"));
     assert!(!rep_str.contains("report.png"));
     assert!(!rep_str.contains("Uploads/"));
@@ -755,6 +757,33 @@ async fn default_params_and_saved_rosters_survive_reset_exam() {
     let after_del = ta.delete_roster_preset(gid);
     assert_eq!(after_del.len(), 1);
     assert_eq!(after_del[0].name, "Group B");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn export_index_html_and_never_joined_absence() {
+    let noop: plcguard_ta_engine::Sink = Arc::new(|_| {});
+    let ta = TaEngine::open(TaConfig { data_dir: dir("export-idx"), listen_port: 0 }, noop).await.unwrap();
+    ta.create_exam("Final PLC", "TA", vec!["elearn.ut.ac.ir".into()], "").unwrap();
+    ta.set_roster("810101234,Ali\n810101235,Sara").unwrap();
+    ta.start_exam().unwrap();
+    ta.end_exam().unwrap();
+
+    let work = dir("export-idx-out");
+    let full = work.join("full.zip");
+    ta.export_all_data_zip(&full).unwrap();
+    let s = String::from_utf8_lossy(&std::fs::read(&full).unwrap()).into_owned();
+    assert!(s.contains("index.html"));
+    assert!(s.contains("./810101234-Ali/report.html"));
+    assert!(s.contains("./810101235-Sara/report.html"));
+    assert!(s.contains("غایب (عدم ورود)"));
+    assert!(s.contains("غیبت کامل"));
+    assert!(s.contains("Absences: 1 (full exam - never joined)"));
+
+    let one_rep = work.join("one-rep.zip");
+    ta.export_student_zip("810101234", &one_rep, false).unwrap();
+    let one_s = String::from_utf8_lossy(&std::fs::read(&one_rep).unwrap()).into_owned();
+    assert!(one_s.contains("810101234-Ali/report.html"));
+    assert!(one_s.contains("810101234-Ali/report.txt"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
