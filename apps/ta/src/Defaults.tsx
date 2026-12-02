@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useMutation } from "@tanstack/react-query";
 import { Pencil, Trash2, Users } from "lucide-react";
-import { Button, Card, CardContent, CardHeader, CardTitle, Input, Label, Textarea } from "@plcguard/ui";
+import { Button, Card, CardContent, CardHeader, CardTitle, ConfirmDialog, Input, Label, Textarea } from "@plcguard/ui";
 
 const lines = (s: string) => s.split(/[\n,]+/).map((x) => x.trim()).filter(Boolean);
 
@@ -44,6 +44,7 @@ export function Defaults() {
   const [rosterName, setRosterName] = useState("");
   const [rosterText, setRosterText] = useState("");
   const [rosterMsg, setRosterMsg] = useState<string | null>(null);
+  const [confirmDel, setConfirmDel] = useState<SavedRoster | null>(null);
 
   const load = () => invoke<string[]>("default_allowlist").then((l) => { setText(l.join("\n")); setLoaded(true); });
   const loadParams = () => invoke<DefaultParams>("default_params").then((p) => { setParams(p); setParamsLoaded(true); });
@@ -245,7 +246,7 @@ export function Defaults() {
                       size="sm"
                       variant="ghost"
                       className="text-danger"
-                      onClick={() => confirm(`حذف لیست «${r.name}»؟`) && deleteRoster.mutate(r.id)}
+                      onClick={() => setConfirmDel(r)}
                     >
                       <Trash2 className="size-3.5" /> حذف
                     </Button>
@@ -291,6 +292,15 @@ export function Defaults() {
           </div>
         </CardContent>
       </Card>
+      <ConfirmDialog
+        open={confirmDel !== null}
+        onOpenChange={(o) => !o && setConfirmDel(null)}
+        title="حذف لیست دانشجو"
+        description={confirmDel ? `آیا از حذف لیست «${confirmDel.name}» مطمئن هستید؟` : undefined}
+        confirmText="حذف"
+        variant="danger"
+        onConfirm={() => confirmDel && deleteRoster.mutate(confirmDel.id)}
+      />
     </div>
   );
 }

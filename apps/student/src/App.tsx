@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { QueryClient, QueryClientProvider, useMutation, useQuery } from "@tanstack/react-query";
-import { Badge, Button, Card, CardContent, CardHeader, CardTitle, Input, Label, cn } from "@plcguard/ui";
+import { Badge, Button, Card, CardContent, CardHeader, CardTitle, ConfirmDialog, Input, Label, Markdown, cn } from "@plcguard/ui";
 import { ArrowRight, Bell, Download, Lock, ShieldAlert, ShieldCheck, Trash2, Upload, Wifi, WifiOff, XCircle } from "lucide-react";
 import { useStore, type UiState } from "./store";
 
@@ -357,6 +357,7 @@ function FirewallCard({ s }: { s: UiState }) {
 
 function OfflineCard({ s }: { s: UiState }) {
   const [err, setErr] = useState<string | null>(null);
+  const [confirmFinish, setConfirmFinish] = useState(false);
   const run = async (cmd: string, args?: Record<string, unknown>) => {
     setErr(null);
     try {
@@ -393,9 +394,18 @@ function OfflineCard({ s }: { s: UiState }) {
           )}
           <p className="text-muted-foreground">وای‌فای، اترنت و بلوتوث باید تا پایان آزمون خاموش بماند؛ وضعیت مرتب بررسی و ثبت می‌شود.</p>
           {err && <p className="text-danger">{err}</p>}
-          <Button variant="danger" className="w-full" onClick={() => confirm("آزمون تمام شد؟ لاگ بسته و ذخیره می‌شود.") && run("finish_offline")}>
+          <Button variant="danger" className="w-full" onClick={() => setConfirmFinish(true)}>
             پایان آزمون و ذخیره‌ی لاگ
           </Button>
+          <ConfirmDialog
+            open={confirmFinish}
+            onOpenChange={setConfirmFinish}
+            title="پایان آزمون در حالت آفلاین"
+            description="آزمون تمام شد؟ لاگ آفلاین بسته و ذخیره می‌شود."
+            confirmText="پایان و ذخیره لاگ"
+            variant="danger"
+            onConfirm={() => run("finish_offline")}
+          />
         </CardContent>
       </Card>
     );
@@ -645,7 +655,7 @@ function NotificationsCard({ s }: { s: UiState }) {
                     <span className="font-semibold text-primary">پیام TA</span>
                     <span className="num">{new Date(n.ts_ms).toLocaleTimeString("fa-IR", { hour12: false })}</span>
                   </div>
-                  {n.text && <p className="whitespace-pre-wrap break-words leading-relaxed">{n.text}</p>}
+                  {n.text && <Markdown content={n.text} />}
                   {n.image && (
                     <img
                       src={n.image}

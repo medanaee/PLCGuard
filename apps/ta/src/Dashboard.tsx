@@ -2,14 +2,14 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useMutation } from "@tanstack/react-query";
 import { createColumnHelper, flexRender, getCoreRowModel, getSortedRowModel, useReactTable, type SortingState } from "@tanstack/react-table";
-import { AlertTriangle, Bell, Copy, Download, Eraser, ImagePlus, Monitor, Pause, Play, Square, Users, Volume2, VolumeX, X } from "lucide-react";
-import { Badge, Button, Card, CardContent, CardHeader, CardTitle, Input, Label, Textarea, cn } from "@plcguard/ui";
+import { AlertTriangle, Bell, Copy, Download, Eraser, Monitor, Pause, Play, Square, Users, Volume2, VolumeX } from "lucide-react";
+import { Badge, Button, Card, CardContent, CardHeader, CardTitle, ConfirmDialog, Input, Label, cn } from "@plcguard/ui";
 import { Settings } from "./Settings";
 import { Defaults } from "./Defaults";
 import { Files } from "./Files";
 import { StudentPage } from "./StudentPage";
+import { NotifyDialog } from "./NotifyDialog";
 import { useStore, type Alert, type Snapshot, type StudentRow } from "./store";
-import { compressImageFile } from "./imageUtil";
 
 const STATUS: Record<string, { label: string; tone: "ok" | "warn" | "danger" | "info" | "neutral"; rank: number }> = {
   violation: { label: "تخلف", tone: "danger", rank: 0 },
@@ -67,17 +67,10 @@ function Header({ s }: { s: Snapshot }) {
   const end = useMutation({ mutationFn: () => invoke("end_exam") });
   const clearAll = useMutation({ mutationFn: () => invoke("clear_overlay", { student: null }) });
   const [notifyModal, setNotifyModal] = useState(false);
-  const [broadcastText, setBroadcastText] = useState("");
-  const [broadcastImg, setBroadcastImg] = useState<string | null>(null);
-  const broadcastImgRef = useRef<HTMLInputElement>(null);
+  const [confirmAct, setConfirmAct] = useState<"start" | "pause" | "resume" | "end" | null>(null);
   const notifyAll = useMutation({
     mutationFn: (v: { text?: string; image?: string | null }) =>
       invoke("signal_student", { student: "*", notify: v.text ?? null, image: v.image ?? null, blueBorder: null, sound: null }),
-    onSuccess: () => {
-      setBroadcastText("");
-      setBroadcastImg(null);
-      setNotifyModal(false);
-    },
   });
   const [copiedAddr, setCopiedAddr] = useState<string | null>(null);
   const online = s.students.filter((x) => x.status === "online").length;
@@ -123,22 +116,22 @@ function Header({ s }: { s: Snapshot }) {
             <Eraser className="size-3.5" /> بستن همه قرمزها
           </Button>
           {s.is_central && s.phase === "pending" && (
-            <Button size="sm" disabled={s.roster_count === 0} onClick={() => confirm("آزمون شروع شود؟") && start.mutate()}>
+            <Button size="sm" disabled={s.roster_count === 0} onClick={() => setConfirmAct("start")}>
               <Play className="size-3.5" /> شروع آزمون
             </Button>
           )}
           {s.is_central && s.phase === "running" && (
-            <Button variant="outline" size="sm" onClick={() => confirm("آزمون موقتاً متوقف شود؟ فایروال دانشجوها غیرفعال می‌شود و بدون تخلف یا غیبت می‌توانند برنامه را ببندند.") && pause.mutate()}>
+            <Button variant="outline" size="sm" onClick={() => setConfirmAct("pause")}>
               <Pause className="size-3.5" /> توقف موقت
             </Button>
           )}
           {s.is_central && s.phase === "paused" && (
-            <Button size="sm" onClick={() => confirm("آزمون از سر گرفته شود؟") && resume.mutate()}>
+            <Button size="sm" onClick={() => setConfirmAct("resume")}>
               <Play className="size-3.5" /> از سرگیری آزمون
             </Button>
           )}
           {s.is_central && (s.phase === "running" || s.phase === "paused") && (
-            <Button variant="danger" size="sm" onClick={() => confirm("پایان آزمون برای همه؟") && end.mutate()}>
+            <Button variant="danger" size="sm" onClick={() => setConfirmAct("end")}>
               <Square className="size-3.5" /> پایان آزمون
             </Button>
           )}
@@ -162,65 +155,43 @@ function Header({ s }: { s: Snapshot }) {
           <span className="num text-muted-foreground">:{s.listen_port}</span>
         )}
       </div>
-      {notifyModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" onClick={() => setNotifyModal(false)}>
-          <div className="w-full max-w-md space-y-3 rounded-lg border bg-card p-4" onClick={(e) => e.stopPropagation()}>
-            <div className="flex items-center justify-between">
-              <div className="text-sm font-semibold">ارسال نوتیفیکیشن همگانی به همه دانشجوها</div>
-              <button type="button" className="text-muted-foreground hover:text-foreground" onClick={() => setNotifyModal(false)}>
-                <X className="size-4" />
-              </button>
-            </div>
-            <Textarea
-              rows={3}
-              placeholder="متن پیام برای همه‌ی دانشجوها…"
-              value={broadcastText}
-              onChange={(e) => setBroadcastText(e.target.value)}
-            />
-            <div className="flex items-center gap-2">
-              <input
-                ref={broadcastImgRef}
-                type="file"
-                accept="image/*"
-                className="hidden"
-                onChange={async (e) => {
-                  const f = e.target.files?.[0];
-                  if (f) {
-                    try {
-                      setBroadcastImg(await compressImageFile(f));
-                    } catch {}
-                  }
-                  e.target.value = "";
-                }}
-              />
-              <Button size="sm" variant="outline" onClick={() => broadcastImgRef.current?.click()}>
-                <ImagePlus className="size-3.5" /> پیوست عکس (اختیاری)
-              </Button>
-              <Button
-                size="sm"
-                className="mr-auto"
-                disabled={(!broadcastText.trim() && !broadcastImg) || notifyAll.isPending}
-                onClick={() => notifyAll.mutate({ text: broadcastText.trim() || undefined, image: broadcastImg })}
-              >
-                <Bell className="size-3.5" /> ارسال به همه
-              </Button>
-            </div>
-            {broadcastImg && (
-              <div className="relative inline-block">
-                <img src={broadcastImg} alt="پیش‌نمایش" className="max-h-36 rounded-md border object-contain" />
-                <button
-                  type="button"
-                  className="absolute -left-2 -top-2 rounded-full bg-danger p-0.5 text-white"
-                  onClick={() => setBroadcastImg(null)}
-                  title="حذف تصویر"
-                >
-                  <X className="size-3.5" />
-                </button>
-              </div>
-            )}
-          </div>
-        </div>
-      )}
+      <NotifyDialog
+        open={notifyModal}
+        onOpenChange={setNotifyModal}
+        title="ارسال نوتیفیکیشن همگانی به همه دانشجوها"
+        busy={notifyAll.isPending}
+        onSend={(v) => notifyAll.mutate(v)}
+      />
+      <ConfirmDialog
+        open={confirmAct !== null}
+        onOpenChange={(o) => !o && setConfirmAct(null)}
+        title={
+          confirmAct === "start"
+            ? "شروع آزمون"
+            : confirmAct === "pause"
+              ? "توقف موقت آزمون"
+              : confirmAct === "resume"
+                ? "از سرگیری آزمون"
+                : "پایان آزمون"
+        }
+        description={
+          confirmAct === "start"
+            ? "آزمون برای همه‌ی دانشجوها شروع شود؟"
+            : confirmAct === "pause"
+              ? "فایروال دانشجوها موقتاً غیرفعال می‌شود و بدون تخلف یا غیبت می‌توانند برنامه را ببندند."
+              : confirmAct === "resume"
+                ? "آزمون دوباره از سر گرفته شود؟"
+                : "آزمون برای همه‌ی دانشجوها پایان یابد؟"
+        }
+        confirmText={confirmAct === "end" ? "پایان آزمون" : "تأیید"}
+        variant={confirmAct === "end" ? "danger" : "default"}
+        onConfirm={() => {
+          if (confirmAct === "start") start.mutate();
+          else if (confirmAct === "pause") pause.mutate();
+          else if (confirmAct === "resume") resume.mutate();
+          else if (confirmAct === "end") end.mutate();
+        }}
+      />
     </header>
   );
 }
@@ -245,10 +216,17 @@ function Students({ s, onOpen }: { s: Snapshot; onOpen: (id: string) => void }) 
   const [q, setQ] = useState("");
   const [filter, setFilter] = useState("all");
   const [sorting, setSorting] = useState<SortingState>([{ id: "status", desc: false }]);
+  const [notifyTarget, setNotifyTarget] = useState<{ id: string; name: string } | null>(null);
   const clear = useMutation({ mutationFn: (id: string) => invoke("clear_overlay", { student: id }) });
   const signal = useMutation({
-    mutationFn: (v: { id: string; notify?: string; blueBorder?: boolean; sound?: boolean }) =>
-      invoke("signal_student", { student: v.id, notify: v.notify ?? null, blueBorder: v.blueBorder ?? null, sound: v.sound ?? null }),
+    mutationFn: (v: { id: string; notify?: string; image?: string | null; blueBorder?: boolean; sound?: boolean }) =>
+      invoke("signal_student", {
+        student: v.id,
+        notify: v.notify ?? null,
+        image: v.image ?? null,
+        blueBorder: v.blueBorder ?? null,
+        sound: v.sound ?? null,
+      }),
   });
 
   const group = GROUPS.find((g) => g.key === filter) ?? GROUPS[0];
@@ -310,10 +288,7 @@ function Students({ s, onOpen }: { s: Snapshot; onOpen: (id: string) => void }) 
                 size="sm"
                 variant="outline"
                 title="ارسال نوتیفیکیشن"
-                onClick={() => {
-                  const text = prompt(`پیام نوتیفیکیشن برای ${r.id}:`);
-                  if (text && text.trim()) signal.mutate({ id: r.id, notify: text.trim() });
-                }}
+                onClick={() => setNotifyTarget({ id: r.id, name: r.name })}
               >
                 <Bell className="size-3.5" />
               </Button>
@@ -386,6 +361,13 @@ function Students({ s, onOpen }: { s: Snapshot; onOpen: (id: string) => void }) 
           </table>
         </div>
       </Card>
+      <NotifyDialog
+        open={notifyTarget !== null}
+        onOpenChange={(o) => !o && setNotifyTarget(null)}
+        title={notifyTarget ? `ارسال نوتیفیکیشن به ${notifyTarget.name || notifyTarget.id} (${notifyTarget.id})` : "ارسال نوتیفیکیشن"}
+        busy={signal.isPending}
+        onSend={(v) => notifyTarget && signal.mutate({ id: notifyTarget.id, notify: v.text, image: v.image })}
+      />
     </div>
   );
 }

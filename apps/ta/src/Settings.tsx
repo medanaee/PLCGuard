@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useMutation } from "@tanstack/react-query";
 import { Download, Users } from "lucide-react";
-import { Button, Card, CardContent, CardHeader, CardTitle, Input, Label, Textarea } from "@plcguard/ui";
+import { Button, Card, CardContent, CardHeader, CardTitle, ConfirmDialog, Input, Label, Textarea } from "@plcguard/ui";
 import { useStore, type Snapshot } from "./store";
 import type { SavedRoster } from "./Defaults";
 
@@ -18,6 +18,7 @@ export function Settings({ s }: { s: Snapshot }) {
   const [peer, setPeer] = useState("");
   const [msg, setMsg] = useState<string | null>(null);
   const [exportStatus, setExportStatus] = useState<{ label: string; path?: string; isError?: boolean } | null>(null);
+  const [confirmReset, setConfirmReset] = useState(false);
   const central = s.is_central;
 
   useEffect(() => {
@@ -193,10 +194,7 @@ export function Settings({ s }: { s: Snapshot }) {
             <Button
               variant="danger"
               className="mr-auto order-last"
-              onClick={() =>
-                confirm("خروج از این آزمون؟ کلیدها، لیست دانشجوها و همه رویدادهای این دستگاه پاک می‌شود (پیش‌فرض‌های ذخیره‌شده می‌مانند). اول خروجی CSV بگیرید.") &&
-                invoke("reset_exam").then(async () => useStore.getState().setSnap(await invoke("get_snapshot")))
-              }
+              onClick={() => setConfirmReset(true)}
             >
               خروج و پاک‌کردن آزمون
             </Button>
@@ -208,6 +206,15 @@ export function Settings({ s }: { s: Snapshot }) {
           </div>
         </CardContent>
       </Card>
+      <ConfirmDialog
+        open={confirmReset}
+        onOpenChange={setConfirmReset}
+        title="خروج و پاک‌کردن آزمون"
+        description="کلیدها، لیست دانشجوها و همه رویدادهای این دستگاه پاک می‌شود (پیش‌فرض‌های ذخیره‌شده می‌مانند). مطمئن شوید قبلاً خروجی گرفته‌اید."
+        confirmText="پاک‌کردن و خروج"
+        variant="danger"
+        onConfirm={() => invoke("reset_exam").then(async () => useStore.getState().setSnap(await invoke("get_snapshot")))}
+      />
     </div>
   );
 }
