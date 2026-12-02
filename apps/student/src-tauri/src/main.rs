@@ -336,6 +336,19 @@ fn overlay_set_clickable(app: AppHandle, clickable: bool) {
 }
 
 #[tauri::command]
+fn focus_main_window(app: AppHandle) {
+    let a = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(w) = a.get_webview_window("main") {
+            let _ = w.unminimize();
+            let _ = w.show();
+            let _ = w.set_focus();
+            let _ = w.emit("focus-notifications", ());
+        }
+    });
+}
+
+#[tauri::command]
 async fn leave_session(app: AppHandle, st: State<'_, App>) -> Result<(), String> {
     let eng = st.engine.lock().unwrap().clone();
     if let Some(e) = eng {
@@ -669,7 +682,7 @@ fn main() {
             );
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![start_session, leave_session, overlay_set_clickable, get_state, relaunch_elevated, vpn_status, close_unauthorized, enable_firewall, run_selftest, request_offline, start_offline, finish_offline, stage_file_chunk, download_file, upload_file, delete_upload, refresh_my_uploads])
+        .invoke_handler(tauri::generate_handler![start_session, leave_session, overlay_set_clickable, focus_main_window, get_state, relaunch_elevated, vpn_status, close_unauthorized, enable_firewall, run_selftest, request_offline, start_offline, finish_offline, stage_file_chunk, download_file, upload_file, delete_upload, refresh_my_uploads])
         .on_window_event(|window, event| {
             if window.label() != "main" {
                 return;

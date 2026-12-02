@@ -255,7 +255,7 @@
         if (window.__setOverlayClickable) window.__setOverlayClickable(!!on);
       }
 
-      function dismissNotify() {
+      function dismissNotify(openApp) {
         if (!activeNotify && !activeNotifyImage) return;
         activeNotify = null;
         activeNotifyImage = null;
@@ -265,11 +265,17 @@
         }
         setClickable(false);
         render(lastState);
+        if (openApp && window.__focusMainWindow) {
+          window.__focusMainWindow();
+        }
       }
 
-      document.getElementById("island").addEventListener("click", dismissNotify);
-      document.addEventListener("click", (e) => {
-        if (activeNotify || activeNotifyImage) dismissNotify();
+      document.getElementById("island").addEventListener("click", (e) => {
+        e.stopPropagation();
+        dismissNotify(true);
+      });
+      document.addEventListener("click", () => {
+        if (activeNotify || activeNotifyImage) dismissNotify(false);
       });
 
       function escHtml(str) {
@@ -287,8 +293,9 @@
           .replace(/^#{1,3}\s+/gm, "**")
           .replace(/^>\s+/gm, "")
           .replace(/^\s*[-*]\s+/gm, "• ");
-        const truncated = cleaned.length > 130;
-        const slice = truncated ? cleaned.slice(0, 130) + "…" : cleaned;
+        const lineCount = cleaned.split("\n").length;
+        const truncated = cleaned.length > 130 || lineCount > 3;
+        const slice = cleaned.length > 130 ? cleaned.slice(0, 130) + "…" : cleaned;
         let html = escHtml(slice);
         html = html
           .replace(/`([^`]+)`/g, "<code>$1</code>")
@@ -322,8 +329,15 @@
         msg.innerHTML = html;
         nhint.textContent =
           truncated || activeNotifyImage
-            ? "مشاهده کامل در اپ دانشجو · برای بستن کلیک کنید"
-            : "برای بستن کلیک کنید";
+            ? "ادامه مطلب در اپ دانشجو · برای مشاهده کلیک کنید"
+            : "برای مشاهده در اپ دانشجو کلیک کنید";
+        if (hasNotify && !truncated && !activeNotifyImage) {
+          requestAnimationFrame(() => {
+            if (msg.scrollHeight > msg.clientHeight + 2) {
+              nhint.textContent = "ادامه مطلب در اپ دانشجو · برای مشاهده کلیک کنید";
+            }
+          });
+        }
 
         if (activeNotifyImage) {
           nimg.src = activeNotifyImage;
@@ -374,7 +388,7 @@
           activeNotifyImage = s.notifyImage || null;
           setClickable(true);
           if (notifyTimer) clearTimeout(notifyTimer);
-          notifyTimer = setTimeout(dismissNotify, 9500);
+          notifyTimer = setTimeout(() => dismissNotify(false), 9500);
         }
         render(s);
       };

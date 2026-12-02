@@ -634,9 +634,41 @@ function FilesCards({ s }: { s: UiState }) {
 
 function NotificationsCard({ s }: { s: UiState }) {
   const [zoom, setZoom] = useState<string | null>(null);
+  const cardRef = useRef<HTMLDivElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
   const items = s.notifications ?? [];
+  const latestId = items[0]?.id ?? "";
+
+  // Auto-scroll notifications list to top whenever a new notification arrives.
+  useEffect(() => {
+    if (latestId && listRef.current) {
+      listRef.current.scrollTo({ top: 0, behavior: "smooth" });
+    }
+  }, [latestId]);
+
+  // When user clicks a Dynamic Island notification, bring NotificationsCard into view & scroll to top.
+  useEffect(() => {
+    const un = listen("focus-notifications", () => {
+      cardRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+      listRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+    });
+    return () => {
+      un.then((f) => f());
+    };
+  }, []);
+
+  // Escape key closes zoomed image.
+  useEffect(() => {
+    if (!zoom) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setZoom(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [zoom]);
+
   return (
-    <>
+    <div ref={cardRef}>
       <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-1.5">
@@ -648,21 +680,25 @@ function NotificationsCard({ s }: { s: UiState }) {
           {items.length === 0 ? (
             <p className="text-xs text-muted-foreground">هنوز پیامی دریافت نشده است.</p>
           ) : (
-            <div className="max-h-72 space-y-2 overflow-y-auto pr-0.5">
+            <div ref={listRef} className="max-h-96 space-y-2 overflow-y-auto pr-0.5">
               {items.map((n) => (
-                <div key={n.id} className="rounded-md border bg-muted/40 p-2.5 text-xs space-y-1.5">
+                <div key={n.id} className="rounded-md border bg-muted/40 p-3 text-xs space-y-2">
                   <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
                     <span className="font-semibold text-primary">پیام TA</span>
                     <span className="num">{new Date(n.ts_ms).toLocaleTimeString("fa-IR", { hour12: false })}</span>
                   </div>
                   {n.text && <Markdown content={n.text} />}
                   {n.image && (
-                    <img
-                      src={n.image}
-                      alt="پیوست TA"
-                      className="max-h-44 w-auto cursor-zoom-in rounded-md border object-contain"
-                      onClick={() => setZoom(n.image)}
-                    />
+                    <div className="space-y-1">
+                      <img
+                        src={n.image}
+                        alt="پیوست TA"
+                        className="max-h-52 w-auto cursor-zoom-in rounded-md border object-contain transition-opacity hover:opacity-90"
+                        onClick={() => setZoom(n.image)}
+                        title="برای مشاهده در اندازه بزرگ کلیک کنید"
+                      />
+                      <div className="text-[10.5px] text-muted-foreground">برای بزرگ‌نمایی روی تصویر کلیک کنید</div>
+                    </div>
                   )}
                 </div>
               ))}
@@ -672,13 +708,25 @@ function NotificationsCard({ s }: { s: UiState }) {
       </Card>
       {zoom && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-4 backdrop-blur-[2px]"
           onClick={() => setZoom(null)}
         >
-          <img src={zoom} alt="بزرگ‌نمایی" className="max-h-[90vh] max-w-[92vw] rounded-lg border object-contain" />
+          <button
+            type="button"
+            className="fixed left-4 top-4 rounded-full bg-card/90 px-3 py-1.5 text-xs font-semibold text-foreground border hover:bg-card"
+            onClick={() => setZoom(null)}
+          >
+            بستن ✕
+          </button>
+          <img
+            src={zoom}
+            alt="بزرگ‌نمایی"
+            className="max-h-[90vh] max-w-[94vw] rounded-lg border bg-black/40 object-contain"
+            onClick={(e) => e.stopPropagation()}
+          />
         </div>
       )}
-    </>
+    </div>
   );
 }
 
@@ -866,7 +914,7 @@ function Shell() {
   }, []);
 
   return (
-    <main className="mx-auto flex min-h-full max-w-md flex-col gap-3 p-4">
+    <main className="mx-auto flex min-h-full max-w-2xl flex-col gap-3 p-4">
       <header className="flex items-center gap-2">
         <ShieldCheck className="size-5 text-primary" />
         <h1 className="text-base font-semibold">PLCGuard</h1>
