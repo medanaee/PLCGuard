@@ -328,5 +328,31 @@ pub fn close_vpn(vpn_procs: &[String]) -> CloseResult {
 pub fn close_procs(procs: &[String]) -> CloseResult {
     let mut sys = System::new();
     sys.refresh_processes(ProcessesToUpdate::All, true);
-    kill_matching(&sys, procs, &std::collections::HashSet::new())
+    let mut wsl_shut_down = false;
+    #[cfg(windows)]
+    {
+        let has_wsl = sys.processes().values().any(|p| {
+            let n = norm(&p.name().to_string_lossy());
+            (n == "vmmem" || n == "vmmemwsl" || n.starts_with("vmmem") || n == "wsl" || n == "wslhost")
+                && proc_listed(&p.name().to_string_lossy(), procs)
+        });
+        if has_wsl {
+            use std::os::windows::process::CommandExt;
+            if std::process::Command::new("wsl")
+                .args(["--shutdown"])
+                .creation_flags(0x0800_0000)
+                .status()
+                .map_or(false, |s| s.success())
+            {
+                wsl_shut_down = true;
+                std::thread::sleep(std::time::Duration::from_millis(600));
+                sys.refresh_processes(ProcessesToUpdate::All, true);
+            }
+        }
+    }
+    let mut res = kill_matching(&sys, procs, &std::collections::HashSet::new());
+    if wsl_shut_down {
+        res.killed.push("WSL (vmmemWSL)".into());
+    }
+    res
 }
