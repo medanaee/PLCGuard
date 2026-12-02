@@ -346,6 +346,16 @@ pub struct StudentEngine {
     tasks: Mutex<Vec<JoinHandle<()>>>,
 }
 
+impl Drop for StudentEngine {
+    fn drop(&mut self) {
+        self.sh.stopping.store(true, Ordering::SeqCst);
+        self.sh.stop_notify.notify_waiters();
+        for h in self.tasks.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+            h.abort();
+        }
+    }
+}
+
 impl StudentEngine {
     pub fn start(cfg: StudentConfig, sink: Sink) -> Result<Self, String> {
         if !valid_student_id(&cfg.student_id) {
@@ -521,7 +531,7 @@ async fn link_manager(sh: Arc<Shared>) {
         let _ = addr_tx.send(a.clone());
     }
     if !sh.cfg.light {
-        discovery(sh.cfg.room_code.clone(), addr_tx.clone());
+        discovery(sh.clone(), addr_tx.clone());
         tokio::spawn(udp_discovery(sh.clone(), addr_tx.clone()));
         if sh.cfg.manual_addrs.is_empty() {
             tokio::spawn(subnet_scan(sh.clone(), addr_tx));
@@ -539,22 +549,30 @@ async fn link_manager(sh: Arc<Shared>) {
     }
 }
 
-fn discovery(room: String, out: mpsc::UnboundedSender<String>) {
+fn discovery(sh: Arc<Shared>, out: mpsc::UnboundedSender<String>) {
     use mdns_sd::{ServiceDaemon, ServiceEvent};
-    let want = normalise_room_code(&room).to_lowercase();
+    let want = normalise_room_code(&sh.cfg.room_code).to_lowercase();
     std::thread::spawn(move || {
         let Ok(d) = ServiceDaemon::new() else { return };
-        let Ok(rx) = d.browse(MDNS_SERVICE) else { return };
-        while let Ok(ev) = rx.recv() {
-            if let ServiceEvent::ServiceResolved(info) = ev {
-                if info.get_property_val_str("rc").map(|s| s.to_lowercase()) != Some(want.clone()) {
-                    continue;
+        let Ok(rx) = d.browse(MDNS_SERVICE) else {
+            let _ = d.shutdown();
+            return;
+        };
+        while !sh.stopping.load(Ordering::SeqCst) {
+            match rx.recv_timeout(Duration::from_millis(400)) {
+                Ok(ServiceEvent::ServiceResolved(info)) => {
+                    if info.get_property_val_str("rc").map(|s| s.to_lowercase()) != Some(want.clone()) {
+                        continue;
+                    }
+                    for ip in info.get_addresses_v4() {
+                        let _ = out.send(format!("{}:{}", ip, info.get_port()));
+                    }
                 }
-                for ip in info.get_addresses_v4() {
-                    let _ = out.send(format!("{}:{}", ip, info.get_port()));
-                }
+                Ok(_) => {}
+                Err(_) => {}
             }
         }
+        let _ = d.shutdown();
     });
 }
 

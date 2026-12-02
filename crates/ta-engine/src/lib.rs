@@ -235,10 +235,21 @@ pub(crate) struct Inner {
     pub mdns: Mutex<Option<mdns_sd::ServiceDaemon>>,
     pub rt: tokio::runtime::Handle,
     pub epoch: AtomicU64,
+    pub closed: AtomicBool,
 }
 
 pub struct TaEngine {
     pub(crate) inn: Arc<Inner>,
+}
+
+impl Drop for TaEngine {
+    fn drop(&mut self) {
+        self.inn.closed.store(true, Ordering::SeqCst);
+        self.inn.epoch.fetch_add(1, Ordering::SeqCst);
+        if let Some(d) = self.inn.mdns.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = d.shutdown();
+        }
+    }
 }
 
 type R<T> = Result<T, String>;
@@ -933,6 +944,7 @@ impl TaEngine {
             mdns: Mutex::new(None),
             rt: tokio::runtime::Handle::current(),
             epoch: AtomicU64::new(0),
+            closed: AtomicBool::new(false),
         });
         net::start_listener(&inn, cfg.listen_port).await?;
 
@@ -987,8 +999,11 @@ impl TaEngine {
         let i2 = inn.clone();
         tokio::spawn(async move {
             let mut n = 0u32;
-            loop {
+            while !i2.closed.load(Ordering::Relaxed) {
                 tokio::time::sleep(Duration::from_millis(400)).await;
+                if i2.closed.load(Ordering::Relaxed) {
+                    break;
+                }
                 n += 1;
                 if n % 5 == 0 {
                     i2.presence_tick();
