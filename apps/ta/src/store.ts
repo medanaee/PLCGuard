@@ -26,7 +26,7 @@ export interface Snapshot {
 export interface EventView { ts_ms: number; kind: string; process: string; detail: string; ms: number; ok: boolean | null }
 export interface StudentDetail {
   id: string; name: string; from_ms: number; to_ms: number; running: boolean;
-  present: [number, number][]; present_pct: number; tolerance_s: number; events: EventView[];
+  present: [number, number][]; paused: [number, number][]; present_pct: number; tolerance_s: number; events: EventView[];
   offline_granted: boolean; offline_requested: boolean; has_offline_log: boolean; blue_border: boolean; sound: boolean; firewall: "on" | "off" | "unknown"; selftest: "ok" | "failed" | "unknown";
 }
 

@@ -562,6 +562,7 @@ async fn pause_and_resume_exam_allows_closing_without_penalty() {
         false
     })
     .await;
+    assert_eq!(central.student_detail("810101234").paused.len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

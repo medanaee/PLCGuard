@@ -201,6 +201,7 @@ pub(crate) struct StateRec {
     pub end_ms: Option<i64>,
     pub paused_ms: i64,
     pub pause_start_ms: Option<i64>,
+    pub paused_intervals: Vec<(i64, i64)>,
     pub resumed_ms: i64,
     pub auth: Option<Authored>,
 }
@@ -314,6 +315,9 @@ impl Inner {
         let detail = r.data.get("detail").and_then(|v| v.as_str()).unwrap_or("").to_string();
         match r.kind.as_str() {
             "violation" => {
+                if self.phase() == Phase::Paused {
+                    return;
+                }
                 let process = r.data.get("process").and_then(|v| v.as_str()).unwrap_or("");
                 rt.violations += 1;
                 rt.flagged = true;
@@ -582,7 +586,7 @@ impl Inner {
                     false
                 }
             }
-            TaPayload::State { version, phase, start_ms, end_ms, paused_ms, pause_start_ms } => {
+            TaPayload::State { version, phase, start_ms, end_ms, paused_ms, pause_start_ms, paused_intervals } => {
                 let mut cur = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 if version > cur.version {
                     self.store.lock().unwrap_or_else(|e| e.into_inner()).kv_set("state", &serde_json::to_string(a).unwrap());
@@ -590,7 +594,7 @@ impl Inner {
                     let starting = phase == Phase::Running;
                     let pausing = phase == Phase::Paused;
                     let resumed_ms = if starting && prev_phase == Phase::Paused { now_ms() } else { cur.resumed_ms };
-                    *cur = StateRec { version, phase, start_ms, end_ms, paused_ms, pause_start_ms, resumed_ms, auth: Some(a.clone()) };
+                    *cur = StateRec { version, phase, start_ms, end_ms, paused_ms, pause_start_ms, paused_intervals, resumed_ms, auth: Some(a.clone()) };
                     drop(cur);
                     if pausing {
                         // Close active presence chunks up to now and clear any transient closing/silence flags.
@@ -921,7 +925,7 @@ impl TaEngine {
             exam: Mutex::new(None),
             spec: Mutex::new(None),
             roster: Mutex::new((0, vec![], None)),
-            state: Mutex::new(StateRec { version: 0, phase: Phase::Pending, start_ms: None, end_ms: None, paused_ms: 0, pause_start_ms: None, resumed_ms: 0, auth: None }),
+            state: Mutex::new(StateRec { version: 0, phase: Phase::Pending, start_ms: None, end_ms: None, paused_ms: 0, pause_start_ms: None, paused_intervals: vec![], resumed_ms: 0, auth: None }),
             repo: Mutex::new(files::RepoState::default()),
             uploads: Mutex::new(vec![]),
             dl_queue: files::TransferQueue::new(files::MAX_CONCURRENT_DOWNLOADS),
@@ -1077,7 +1081,7 @@ impl TaEngine {
         if self.inn.roster.lock().unwrap_or_else(|e| e.into_inner()).1.is_empty() {
             return Err("ابتدا لیست دانشجوها را وارد کنید".into());
         }
-        self.publish(&ex, TaPayload::State { version, phase: Phase::Running, start_ms: Some(now_ms()), end_ms: None, paused_ms: 0, pause_start_ms: None });
+        self.publish(&ex, TaPayload::State { version, phase: Phase::Running, start_ms: Some(now_ms()), end_ms: None, paused_ms: 0, pause_start_ms: None, paused_intervals: vec![] });
         let _ = self.signal_student("*", Some("آزمون شروع شد! موفق باشید.".into()), None, None);
         Ok(())
     }
@@ -1085,16 +1089,16 @@ impl TaEngine {
     /// Central only: temporarily pauses a running exam (students' firewalls turn off and they may close the app without penalty).
     pub fn pause_exam(&self) -> R<()> {
         let ex = self.central()?;
-        let (version, phase, start_ms, paused_ms) = {
+        let (version, phase, start_ms, paused_ms, paused_intervals) = {
             let s = self.inn.state.lock().unwrap_or_else(|e| e.into_inner());
-            (s.version + 1, s.phase.clone(), s.start_ms, s.paused_ms)
+            (s.version + 1, s.phase.clone(), s.start_ms, s.paused_ms, s.paused_intervals.clone())
         };
         if phase != Phase::Running {
             return Err("آزمون در حال برگزاری نیست".into());
         }
         self.publish(
             &ex,
-            TaPayload::State { version, phase: Phase::Paused, start_ms, end_ms: None, paused_ms, pause_start_ms: Some(now_ms()) },
+            TaPayload::State { version, phase: Phase::Paused, start_ms, end_ms: None, paused_ms, pause_start_ms: Some(now_ms()), paused_intervals },
         );
         let _ = self.signal_student("*", Some("آزمون به‌صورت موقت متوقف شد.".into()), None, None);
         Ok(())
@@ -1103,18 +1107,21 @@ impl TaEngine {
     /// Central only: resumes a paused exam.
     pub fn resume_exam(&self) -> R<()> {
         let ex = self.central()?;
-        let (version, phase, start_ms, paused_ms, pause_start_ms) = {
+        let (version, phase, start_ms, paused_ms, pause_start_ms, mut paused_intervals) = {
             let s = self.inn.state.lock().unwrap_or_else(|e| e.into_inner());
-            (s.version + 1, s.phase.clone(), s.start_ms, s.paused_ms, s.pause_start_ms)
+            (s.version + 1, s.phase.clone(), s.start_ms, s.paused_ms, s.pause_start_ms, s.paused_intervals.clone())
         };
         if phase != Phase::Paused {
             return Err("آزمون در حالت توقف موقت نیست".into());
         }
         let now = now_ms();
         let added = pause_start_ms.map_or(0, |p| (now - p).max(0));
+        if let Some(p) = pause_start_ms {
+            paused_intervals.push((p, now.max(p)));
+        }
         self.publish(
             &ex,
-            TaPayload::State { version, phase: Phase::Running, start_ms, end_ms: None, paused_ms: paused_ms + added, pause_start_ms: None },
+            TaPayload::State { version, phase: Phase::Running, start_ms, end_ms: None, paused_ms: paused_ms + added, pause_start_ms: None, paused_intervals },
         );
         let _ = self.signal_student("*", Some("آزمون از سر گرفته شد.".into()), None, None);
         Ok(())
@@ -1122,13 +1129,18 @@ impl TaEngine {
 
     pub fn end_exam(&self) -> R<()> {
         let ex = self.central()?;
-        let (version, phase, start, paused_ms, pause_start_ms) = {
+        let (version, phase, start, paused_ms, pause_start_ms, mut paused_intervals) = {
             let s = self.inn.state.lock().unwrap_or_else(|e| e.into_inner());
-            (s.version + 1, s.phase.clone(), s.start_ms, s.paused_ms, s.pause_start_ms)
+            (s.version + 1, s.phase.clone(), s.start_ms, s.paused_ms, s.pause_start_ms, s.paused_intervals.clone())
         };
         let now = now_ms();
         let total_paused = paused_ms + if phase == Phase::Paused { pause_start_ms.map_or(0, |p| (now - p).max(0)) } else { 0 };
-        self.publish(&ex, TaPayload::State { version, phase: Phase::Ended, start_ms: start, end_ms: Some(now), paused_ms: total_paused, pause_start_ms: None });
+        if phase == Phase::Paused {
+            if let Some(p) = pause_start_ms {
+                paused_intervals.push((p, now.max(p)));
+            }
+        }
+        self.publish(&ex, TaPayload::State { version, phase: Phase::Ended, start_ms: start, end_ms: Some(now), paused_ms: total_paused, pause_start_ms: None, paused_intervals });
         Ok(())
     }
 
@@ -1171,7 +1183,7 @@ impl TaEngine {
         *i.exam.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *i.spec.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *i.roster.lock().unwrap_or_else(|e| e.into_inner()) = (0, vec![], None);
-        *i.state.lock().unwrap_or_else(|e| e.into_inner()) = StateRec { version: 0, phase: Phase::Pending, start_ms: None, end_ms: None, paused_ms: 0, pause_start_ms: None, resumed_ms: 0, auth: None };
+        *i.state.lock().unwrap_or_else(|e| e.into_inner()) = StateRec { version: 0, phase: Phase::Pending, start_ms: None, end_ms: None, paused_ms: 0, pause_start_ms: None, paused_intervals: vec![], resumed_ms: 0, auth: None };
         *i.repo.lock().unwrap_or_else(|e| e.into_inner()) = files::RepoState::default();
         i.hwid_by_student.lock().unwrap_or_else(|e| e.into_inner()).clear();
         i.student_by_hwid.lock().unwrap_or_else(|e| e.into_inner()).clear();

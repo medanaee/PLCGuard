@@ -76,7 +76,7 @@ mod tests {
         assert!(forged2.open(&root.pubkey(), Some("e1")).is_err());
 
         // a non-central TA cannot publish exam state
-        let st = TaPayload::State { version: 9, phase: Phase::Ended, start_ms: None, end_ms: None, paused_ms: 0, pause_start_ms: None };
+        let st = TaPayload::State { version: 9, phase: Phase::Ended, start_ms: None, end_ms: None, paused_ms: 0, pause_start_ms: None, paused_intervals: vec![] };
         assert!(Authored::by_ta(&ta, &cert, &st).open(&root.pubkey(), Some("e1")).is_err());
         assert!(Authored::by_root(&root, &st).open(&root.pubkey(), Some("e1")).is_ok());
     }

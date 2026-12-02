@@ -214,13 +214,25 @@ pub async fn fw_loop(sh: Arc<Shared>) {
     let mut reported_off = false;
     loop {
         tokio::select! {
-            _ = sleep(Duration::from_secs(15)) => {}
+            _ = sleep(Duration::from_secs(10)) => {}
             _ = sh.spec_notify.notified() => {}
         }
-        if sh.fw_auto_reenable.swap(false, Ordering::SeqCst)
-            && *sh.phase.lock().unwrap_or_else(|e| e.into_inner()) == Phase::Running
-            && !sh.offline_active.load(Ordering::SeqCst)
-        {
+        if sh.stopping.load(Ordering::SeqCst) {
+            return;
+        }
+        let phase = sh.phase.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let accepted = sh.ever_accepted.load(Ordering::SeqCst);
+        let offline = sh.offline_active.load(Ordering::SeqCst);
+        let finished = sh.final_sent.load(Ordering::SeqCst);
+        let ui_on = sh.ui.lock().unwrap_or_else(|e| e.into_inner()).firewall == "on";
+
+        // Automatically enable the firewall whenever the exam is running and this student is in the room.
+        if phase == Phase::Running && accepted && !offline && !finished && !sh.fw_wanted.load(Ordering::SeqCst) && !ui_on {
+            sh.fw_auto_reenable.store(false, Ordering::SeqCst);
+            let _ = enable_fw_inner(&sh).await;
+            continue;
+        }
+        if sh.fw_auto_reenable.swap(false, Ordering::SeqCst) && phase == Phase::Running && !offline && !finished {
             let _ = enable_fw_inner(&sh).await;
             continue;
         }

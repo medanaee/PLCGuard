@@ -52,7 +52,7 @@ impl TaEngine {
             version: 1,
         };
         self.publish(&ex, TaPayload::Spec(spec));
-        self.publish(&ex, TaPayload::State { version: 1, phase: Phase::Pending, start_ms: None, end_ms: None, paused_ms: 0, pause_start_ms: None });
+        self.publish(&ex, TaPayload::State { version: 1, phase: Phase::Pending, start_ms: None, end_ms: None, paused_ms: 0, pause_start_ms: None, paused_intervals: vec![] });
         self.publish(
             &ex,
             TaPayload::Repo {
@@ -321,14 +321,25 @@ impl TaEngine {
     pub fn student_detail(&self, student: &str) -> StudentDetail {
         let evs = self.inn.store.lock().unwrap_or_else(|e| e.into_inner()).student_events(student);
         let now = now_ms();
-        let (start_ms, end_ms, total_paused_ms) = {
+        let (start_ms, end_ms, total_paused_ms, mut paused_iv) = {
             let s = self.inn.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut iv = s.paused_intervals.clone();
             let tp = s.paused_ms + if s.phase == Phase::Paused { s.pause_start_ms.map_or(0, |p| (now - p).max(0)) } else { 0 };
-            (s.start_ms, s.end_ms, tp)
+            if s.phase == Phase::Paused {
+                if let Some(p) = s.pause_start_ms {
+                    iv.push((p, now.max(p)));
+                }
+            }
+            (s.start_ms, s.end_ms, tp, iv)
         };
         let tol_ms = self.inn.presence_tol_ms();
         let from = start_ms.unwrap_or(now);
         let to = end_ms.unwrap_or(now);
+        paused_iv.retain_mut(|(s, e)| {
+            *s = (*s).max(from);
+            *e = (*e).min(to);
+            *e > *s
+        });
 
         // presence = union of the stretches reported by all TAs (+ the one in progress)
         let mut iv: Vec<(i64, i64)> = evs
@@ -395,6 +406,7 @@ impl TaEngine {
             to_ms: to,
             running: end_ms.is_none() && start_ms.is_some(),
             present,
+            paused: paused_iv,
             present_pct: (present_ms as f64 / total_ms as f64 * 100.0).round().min(100.0),
             tolerance_s: (tol_ms / 1000) as u32,
             events,
@@ -463,6 +475,8 @@ pub struct StudentDetail {
     pub running: bool,
     /// Stretches (start, end) during which the student was present.
     pub present: Vec<(i64, i64)>,
+    /// Stretches (start, end) during which the exam was paused (not counted as absence).
+    pub paused: Vec<(i64, i64)>,
     pub present_pct: f64,
     pub tolerance_s: u32,
     pub events: Vec<EventView>,

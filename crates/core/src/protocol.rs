@@ -246,6 +246,8 @@ pub enum TaPayload {
         paused_ms: i64,
         #[serde(default)]
         pause_start_ms: Option<i64>,
+        #[serde(default)]
+        paused_intervals: Vec<(i64, i64)>,
     },
     /// File repository state (metadata only – never sends file bytes until a student downloads).
     Repo {

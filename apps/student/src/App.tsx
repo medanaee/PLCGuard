@@ -276,20 +276,7 @@ function Setup() {
 // ----------------------------------------------------------------- firewall
 
 function FirewallCard({ s }: { s: UiState }) {
-  const [busy, setBusy] = useState(false);
-  const [err, setErr] = useState<string | null>(null);
   const dirty = s.vpn.length + s.ai.length + s.vm.length > 0;
-
-  const enable = async () => {
-    setBusy(true);
-    setErr(null);
-    try {
-      await invoke("enable_firewall");
-    } catch (e) {
-      setErr(String(e));
-    }
-    setBusy(false);
-  };
 
   if (s.firewall === "on") {
     const failed = s.selftest === "failed";
@@ -300,10 +287,10 @@ function FirewallCard({ s }: { s: UiState }) {
             <Lock className={cn("size-6 shrink-0", failed ? "text-danger" : "text-ok")} />
             <div>
               <div className={cn("font-semibold", failed ? "text-danger" : "text-ok")}>
-                {failed ? "محافظت فعال شد ولی تست موفق نبود" : "محافظت فعال است"}
+                {failed ? "محافظت فعال شد ولی تست موفق نبود" : "محافظت شبکه فعال است"}
               </div>
               <p className="text-xs text-muted-foreground">
-                همه‌ی ارتباط‌ها بسته است؛ فقط TA و سایت‌های مجاز باز است. با بستن برنامه یا پایان آزمون، اینترنت خودکار برمی‌گردد.
+                همه‌ی ارتباط‌ها بسته است؛ فقط TA و سایت‌های مجاز باز است. با توقف موقت، پایان آزمون یا بستن برنامه، اینترنت خودکار برمی‌گردد.
               </p>
             </div>
           </div>
@@ -325,17 +312,22 @@ function FirewallCard({ s }: { s: UiState }) {
       </Card>
     );
   }
-  // during the exam an off firewall is as red as a VPN
   const hot = s.phase === "running" && s.accepted && !s.finished;
   return (
-    <Card className={hot || s.firewall === "error" ? "border-2 border-danger bg-danger/10" : "border-primary"}>
+    <Card className={hot || s.firewall === "error" ? "border-2 border-danger bg-danger/10" : "border-primary/40"}>
       <CardHeader>
-        <CardTitle className={hot ? "text-lg text-danger" : ""}>{hot ? "فایروال خاموش است — همین حالا روشنش کنید" : "فعال‌سازی محافظت شبکه"}</CardTitle>
-        <Badge tone={hot || s.firewall === "error" ? "danger" : "warn"}>{s.firewall === "error" ? "خطا" : "غیرفعال"}</Badge>
+        <CardTitle className={hot ? "text-base text-danger" : ""}>
+          {hot ? "در حال فعال‌سازی خودکار فایروال…" : "محافظت شبکه (خودکار)"}
+        </CardTitle>
+        <Badge tone={hot || s.firewall === "error" ? "danger" : "neutral"}>
+          {s.firewall === "error" ? "خطا" : hot ? "در حال فعال‌سازی" : "آماده"}
+        </Badge>
       </CardHeader>
-      <CardContent className="space-y-3">
+      <CardContent className="space-y-2.5">
         <p className="text-xs text-muted-foreground">
-          با زدن دکمه، اینترنت این لپ‌تاپ جز ارتباط با TA و سایت‌های مجاز قطع می‌شود. تا پایان آزمون باید فعال بماند.
+          {hot
+            ? "آزمون در حال برگزاری است و فایروال به‌صورت خودکار فعال می‌شود (نیازی به کلیک نیست). با پایان آزمون، توقف موقت یا بستن برنامه اینترنت خودکار برمی‌گردد."
+            : "به محض شروع یا از سرگیری آزمون توسط TA، فایروال به‌صورت خودکار فعال می‌شود و فقط ارتباط با TA و سایت‌های مجاز باز می‌ماند."}
         </p>
         {s.allowlist.length > 0 && (
           <p className="num text-xs" dir="ltr">
@@ -343,10 +335,7 @@ function FirewallCard({ s }: { s: UiState }) {
           </p>
         )}
         {!s.is_admin && <AdminNotice isAdmin={false} />}
-        {(err || s.firewall_error) && <p className="num rounded bg-danger/10 p-2 text-xs text-danger">{err ?? s.firewall_error}</p>}
-        <Button className="w-full" size="lg" disabled={busy || !s.accepted || dirty || s.phase === "ended"} onClick={enable}>
-          {busy ? "در حال فعال‌سازی…" : "فعال‌سازی"}
-        </Button>
+        {s.firewall_error && <p className="num rounded bg-danger/10 p-2 text-xs text-danger">{s.firewall_error}</p>}
         {dirty && <p className="text-xs text-danger">ابتدا موارد قرمز بالا را ببندید.</p>}
       </CardContent>
     </Card>

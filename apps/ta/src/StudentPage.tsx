@@ -44,6 +44,11 @@ function Timeline({ d }: { d: StudentDetail }) {
     <div>
       <svg viewBox={`0 0 ${W} 74`} className="w-full" role="img" aria-label="حضور و غیبت" direction="ltr">
         <rect x="0" y="22" width={W} height="30" rx="4" className="fill-danger/35" />
+        {(d.paused ?? []).map(([s, e], i) => (
+          <rect key={`p-${i}`} x={x(s)} y="22" width={Math.max(2, x(e) - x(s))} height="30" className="fill-sky-400/65">
+            <title>{`توقف موقت: ${clock(s)} تا ${clock(e)} (${dur(e - s)})`}</title>
+          </rect>
+        ))}
         {d.present.map(([s, e], i) => (
           <rect key={i} x={x(s)} y="22" width={Math.max(2, x(e) - x(s))} height="30" className="fill-ok">
             <title>{`حاضر: ${clock(s)} تا ${clock(e)} (${dur(e - s)})`}</title>
@@ -65,6 +70,7 @@ function Timeline({ d }: { d: StudentDetail }) {
       </svg>
       <div className="mt-1 flex flex-wrap gap-3 text-[11px] text-muted-foreground">
         <span className="flex items-center gap-1"><i className="inline-block size-2.5 rounded-sm bg-ok" /> حاضر</span>
+        <span className="flex items-center gap-1"><i className="inline-block size-2.5 rounded-sm bg-sky-400/75" /> توقف موقت</span>
         <span className="flex items-center gap-1"><i className="inline-block size-2.5 rounded-sm bg-danger/40" /> غایب (قطع، برنامه بسته، یا فایروال خاموش)</span>
         <span className="flex items-center gap-1"><i className="inline-block size-0 border-x-[5px] border-t-[8px] border-x-transparent border-t-danger" /> تخلف / بستن برنامه / فایروال خاموش</span>
         <span className="flex items-center gap-1"><i className="inline-block size-0 border-x-[5px] border-t-[8px] border-x-transparent border-t-primary" /> ورود</span>
@@ -74,11 +80,20 @@ function Timeline({ d }: { d: StudentDetail }) {
   );
 }
 
-/** Stretches (start, end) of the exam during which the student was not there. */
+/** Stretches (start, end) of the exam during which the student was not there (excluding paused intervals). */
 function absences(d: StudentDetail): [number, number][] {
+  const covered: [number, number][] = [...d.present, ...(d.paused ?? [])].sort((a, b) => a[0] - b[0]);
+  const merged: [number, number][] = [];
+  for (const [s, e] of covered) {
+    if (merged.length && s <= merged[merged.length - 1][1] + 1_000) {
+      merged[merged.length - 1][1] = Math.max(merged[merged.length - 1][1], e);
+    } else {
+      merged.push([s, e]);
+    }
+  }
   const out: [number, number][] = [];
   let cur = d.from_ms;
-  for (const [s, e] of d.present) {
+  for (const [s, e] of merged) {
     if (s - cur > 1_000) out.push([cur, s]); // gaps within the tolerance are already merged away
     cur = Math.max(cur, e);
   }

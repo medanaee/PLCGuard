@@ -180,16 +180,29 @@ fn fmt_dur_fa(ms: i64) -> String {
     }
 }
 
-/// Computes absence intervals `(start_ms, end_ms)` for a student; if they never joined, counts 1 full-exam absence.
+/// Computes absence intervals `(start_ms, end_ms)` for a student (excluding exam pause intervals);
+/// if they never joined, counts 1 full-exam absence.
 fn compute_absences(row: &StudentRow, detail: &StudentDetail) -> (Vec<(i64, i64)>, bool) {
     let never_joined = row.last_seen_ms == 0 && detail.present.is_empty();
     if never_joined {
         let span_end = detail.to_ms.max(detail.from_ms);
         return (vec![(detail.from_ms, span_end)], true);
     }
+    let mut covered: Vec<(i64, i64)> = detail.present.iter().chain(detail.paused.iter()).copied().collect();
+    covered.sort();
+    let mut merged: Vec<(i64, i64)> = Vec::new();
+    for (s, e) in covered {
+        if let Some(last) = merged.last_mut() {
+            if s <= last.1 + 1000 {
+                last.1 = last.1.max(e);
+                continue;
+            }
+        }
+        merged.push((s, e));
+    }
     let mut out = Vec::new();
     let mut cur = detail.from_ms;
-    for &(s, e) in &detail.present {
+    for (s, e) in merged {
         if s > cur + 1000 {
             out.push((cur, s));
         }
@@ -240,6 +253,14 @@ fn render_report_html(
     if never_joined {
         segs.push_str("<div class='never'>غیبت کامل — دانشجو در این آزمون وارد نشد</div>");
     } else {
+        for &(s, e) in &detail.paused {
+            let left = ((s - detail.from_ms).max(0) as f64 / total) * 100.0;
+            let width = (((e - s).max(0) as f64 / total) * 100.0).max(0.4);
+            segs.push_str(&format!(
+                "<div class='seg-pause' style='left:{left:.2}%;width:{width:.2}%' title='توقف موقت ({})'></div>",
+                esc_html(&fmt_dur_fa(e - s))
+            ));
+        }
         for &(s, e) in &detail.present {
             let left = ((s - detail.from_ms).max(0) as f64 / total) * 100.0;
             let width = (((e - s).max(0) as f64 / total) * 100.0).max(0.4);
@@ -363,6 +384,7 @@ fn render_report_html(
         .card h2{{margin:0 0 12px;font-size:15px;font-weight:700;display:flex;align-items:center;justify-content:space-between}}\
         .tl-track{{position:relative;height:38px;border-radius:10px;background:rgba(239,68,68,.2);border:1px solid rgba(239,68,68,.35);overflow:hidden}}\
         .seg{{position:absolute;top:0;bottom:0;background:linear-gradient(180deg,#22c55e,#16a34a);box-shadow:0 0 12px rgba(34,197,94,.35)}}\
+        .seg-pause{{position:absolute;top:0;bottom:0;background:linear-gradient(180deg,#38bdf8,#0284c7);opacity:.72}}\
         .never{{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:13px;font-weight:700;color:#fecaca;background:rgba(220,38,38,.35)}}\
         .pin{{position:absolute;top:0;bottom:0;width:3px;z-index:2}}.m-bad{{background:#ef4444}}.m-warn{{background:#f59e0b}}.m-info{{background:#3b82f6}}\
         .ticks{{display:flex;justify-content:space-between;direction:ltr;font-size:11px;color:var(--mut);margin-top:8px;font-variant-numeric:tabular-nums}}\
@@ -397,6 +419,7 @@ fn render_report_html(
           <div class='ticks'>{ticks}</div>\
           <div class='legend'>\
             <span class='lg'><span class='sw' style='background:#22c55e'></span>حاضر</span>\
+            <span class='lg'><span class='sw' style='background:#38bdf8'></span>توقف موقت</span>\
             <span class='lg'><span class='sw' style='background:rgba(239,68,68,.55)'></span>غایب / قطع</span>\
             <span class='lg'><span class='sw' style='background:#ef4444'></span>تخلف / قرمز / بستن برنامه</span>\
             <span class='lg'><span class='sw' style='background:#f59e0b'></span>فایروال / تغییر شبکه</span>\

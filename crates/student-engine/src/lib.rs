@@ -234,8 +234,11 @@ impl Shared {
                         u.selftest_detail = None;
                     });
                 }
-                if phase == Phase::Running && prev_phase == Phase::Paused && self.fw_before_pause.swap(false, Ordering::SeqCst) {
-                    self.fw_auto_reenable.store(true, Ordering::SeqCst);
+                if phase == Phase::Running {
+                    // Always auto-enable firewall when exam starts, resumes, or student rejoins a running exam.
+                    if prev_phase == Phase::Paused {
+                        self.fw_before_pause.store(false, Ordering::SeqCst);
+                    }
                     self.spec_notify.notify_one();
                 }
                 if phase == Phase::Ended {
@@ -310,6 +313,7 @@ impl Shared {
                 if student_id == self.cfg.student_id && session == self.session {
                     if accepted {
                         self.ever_accepted.store(true, Ordering::SeqCst);
+                        self.spec_notify.notify_one();
                     } else if self.ever_accepted.load(Ordering::SeqCst)
                         && self.tas.lock().unwrap_or_else(|e| e.into_inner()).values().any(|t| t.connected)
                     {
