@@ -33,56 +33,56 @@
       @keyframes pulseRed { from { opacity: 0.68; } to { opacity: 1; } }
       @keyframes pulseBlue { from { opacity: 0.78; } to { opacity: 1; } }
 
-      /* Dynamic Island — sleek, flat, zero heavy shadows */
+      /* Dynamic Island — sleek, flat, uniform padding, synchronized corner & size morph */
       #island {
         position: fixed;
         top: 6px;
         left: 50%;
-        transform: translateX(-50%) scale(0.92);
+        transform: translateX(-50%) scale(0.94);
         opacity: 0;
         display: inline-flex;
         flex-direction: column;
         align-items: center;
         justify-content: center;
-        padding: 2px 10px;
-        border-radius: 9999px;
+        padding: 5px;
+        border-radius: 999px;
         color: #ffffff;
         font-size: 11px;
         font-weight: 600;
-        border: 1px solid rgba(255, 255, 255, 0.2);
+        border: 1px solid rgba(255, 255, 255, 0.22);
         box-shadow: none;
         pointer-events: none;
-        max-width: 460px;
+        max-width: 260px;
         transition:
           opacity 0.25s ease,
           transform 0.42s cubic-bezier(0.32, 0.72, 0, 1),
           padding 0.42s cubic-bezier(0.32, 0.72, 0, 1),
           border-radius 0.42s cubic-bezier(0.32, 0.72, 0, 1),
-          background-color 0.3s ease,
-          border-color 0.3s ease;
+          max-width 0.42s cubic-bezier(0.32, 0.72, 0, 1),
+          background-color 0.35s ease,
+          border-color 0.35s ease;
       }
       #island.show {
         opacity: 1;
         transform: translateX(-50%) scale(1);
       }
 
-      /* Compact IDLE states: slim, clean, full-color green/red */
-      #island.state-online {
-        background-color: #16a34a;
+      /* State colors */
+      #island.state-idle {
+        background-color: #ea580c; /* orange: not logged in to any exam */
         border-color: rgba(255, 255, 255, 0.25);
       }
-      #island.state-offline {
-        background-color: #dc2626;
-        border-color: rgba(255, 255, 255, 0.28);
+      #island.state-silver {
+        background-color: #64748b; /* silver-gray: pending / paused / ended */
+        border-color: rgba(226, 232, 240, 0.4);
       }
-
-      /* Expanded Dynamic Island states (zero drop shadow, crisp modern look) */
-      #island.expanded {
-        top: 10px;
-        padding: 10px 22px;
-        border-radius: 22px;
-        font-size: 14px;
-        transform: translateX(-50%) scale(1);
+      #island.state-online {
+        background-color: #16a34a; /* green: logged in, running & healthy */
+        border-color: rgba(255, 255, 255, 0.25);
+      }
+      #island.state-red {
+        background-color: #dc2626; /* big & red: active violation / disconnected */
+        border-color: rgba(254, 202, 202, 0.55);
       }
       #island.state-blue {
         background-color: #1d4ed8;
@@ -92,15 +92,18 @@
         background-color: #4f46e5;
         border-color: rgba(196, 181, 253, 0.55);
       }
-      #island.state-red {
-        background-color: #dc2626;
-        border-color: rgba(254, 202, 202, 0.55);
-      }
       #island.state-notify {
         background-color: #0f172a;
         border-color: rgba(96, 165, 250, 0.65);
-        padding: 12px 22px;
-        border-radius: 20px;
+      }
+
+      /* Expanded Dynamic Island: uniform padding + synchronized less-rounded corners */
+      #island.expanded {
+        top: 10px;
+        padding: 12px;
+        border-radius: 16px;
+        font-size: 14px;
+        max-width: 460px;
       }
 
       .row {
@@ -111,19 +114,7 @@
         white-space: nowrap;
       }
       #island.expanded .row {
-        gap: 10px;
-      }
-
-      #dot {
-        width: 6px;
-        height: 6px;
-        border-radius: 9999px;
-        background: #ffffff;
-        flex-shrink: 0;
-      }
-      #island.expanded #dot {
-        width: 8px;
-        height: 8px;
+        gap: 8px;
       }
 
       /* Animated equalizer bars when TA sound is playing */
@@ -135,11 +126,10 @@
         flex-shrink: 0;
       }
       #island.has-sound #eq { display: inline-flex; }
-      #island.has-sound #dot { display: none; }
       #eq span {
         display: block;
         width: 3px;
-        border-radius: 9999px;
+        border-radius: 999px;
         background: #ffffff;
         animation: eqBar 0.72s ease-in-out infinite alternate;
       }
@@ -165,53 +155,112 @@
         direction: ltr;
         font-variant-numeric: tabular-nums;
         background: rgba(0, 0, 0, 0.22);
-        padding: 0px 6px;
-        border-radius: 9999px;
+        padding: 0 6px;
+        border-radius: 999px;
         font-size: 10.5px;
         font-weight: 600;
       }
       #island.expanded #sid {
-        padding: 1px 8px;
+        padding: 1px 7px;
         font-size: 12px;
       }
 
-      /* Notification body smoothly revealed inside the expanded island */
-      #msg {
+      /* Notification body + optional image smoothly revealed inside the expanded island */
+      #body-wrap {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
         max-height: 0;
         opacity: 0;
         overflow: hidden;
-        font-size: 14px;
+        transition:
+          max-height 0.42s cubic-bezier(0.32, 0.72, 0, 1),
+          opacity 0.3s ease,
+          margin-top 0.42s cubic-bezier(0.32, 0.72, 0, 1);
+      }
+      #island.has-notify {
+        pointer-events: auto;
+        cursor: pointer;
+      }
+      #island.has-notify #body-wrap {
+        max-height: 260px;
+        opacity: 1;
+        margin-top: 8px;
+      }
+      #msg {
+        font-size: 13px;
         font-weight: 600;
-        line-height: 1.6;
+        line-height: 1.55;
         color: #f8fafc;
         text-align: center;
         white-space: normal;
         word-break: break-word;
-        transition: max-height 0.38s cubic-bezier(0.32, 0.72, 0, 1), opacity 0.28s ease, margin-top 0.3s ease;
+        display: -webkit-box;
+        -webkit-line-clamp: 3;
+        -webkit-box-orient: vertical;
+        overflow: hidden;
       }
-      #island.has-notify #msg {
-        max-height: 180px;
-        opacity: 1;
+      #nimg {
+        display: none;
         margin-top: 6px;
+        max-width: 100%;
+        max-height: 115px;
+        border-radius: 8px;
+        border: 1px solid rgba(255, 255, 255, 0.16);
+        object-fit: contain;
       }
+      #nimg.show { display: block; }
+      #nhint {
+        display: none;
+        margin-top: 6px;
+        font-size: 10.5px;
+        color: #93c5fd;
+        opacity: 0.9;
+      }
+      #island.has-notify #nhint { display: block; }
     </style>
   </head>
   <body>
     <div id="f"></div>
     <div id="island">
       <div class="row">
-        <span id="dot"></span>
         <span id="eq"><span></span><span></span><span></span><span></span></span>
         <span id="label"></span>
         <span id="sid"></span>
       </div>
-      <div id="msg"></div>
+      <div id="body-wrap">
+        <div id="msg"></div>
+        <img id="nimg" alt="" />
+        <div id="nhint">برای بستن کلیک کنید · مشاهده کامل در اپ دانشجو</div>
+      </div>
     </div>
     <script>
       let lastNotifyId = "";
       let activeNotify = null;
+      let activeNotifyImage = null;
       let notifyTimer = null;
       let lastState = null;
+
+      function setClickable(on) {
+        if (window.__setOverlayClickable) window.__setOverlayClickable(!!on);
+      }
+
+      function dismissNotify() {
+        if (!activeNotify && !activeNotifyImage) return;
+        activeNotify = null;
+        activeNotifyImage = null;
+        if (notifyTimer) {
+          clearTimeout(notifyTimer);
+          notifyTimer = null;
+        }
+        setClickable(false);
+        render(lastState);
+      }
+
+      document.getElementById("island").addEventListener("click", dismissNotify);
+      document.addEventListener("click", (e) => {
+        if (activeNotify || activeNotifyImage) dismissNotify();
+      });
 
       function render(s) {
         if (!s) return;
@@ -222,58 +271,73 @@
         const label = document.getElementById("label");
         const sid = document.getElementById("sid");
         const msg = document.getElementById("msg");
+        const nimg = document.getElementById("nimg");
+        const nhint = document.getElementById("nhint");
 
-        const hasNotify = !!activeNotify;
-        const expanded = !!(s.red || s.sound || s.blue || hasNotify);
+        const hasNotify = !!(activeNotify || activeNotifyImage);
+        const isViolation = !!(s.red || s.violation || (s.accepted && s.phase === "running" && !s.online));
+        const expanded = !!(isViolation || s.sound || s.blue || hasNotify);
 
-        if (s.sid || expanded) {
-          sid.textContent = s.sid || "";
-          sid.style.display = s.sid ? "" : "none";
-          msg.textContent = activeNotify || "";
+        sid.textContent = s.sid || "";
+        sid.style.display = s.sid ? "" : "none";
+        const rawText = activeNotify || "";
+        const truncated = rawText.length > 130;
+        msg.textContent = truncated ? rawText.slice(0, 130) + "…" : rawText;
+        nhint.textContent =
+          truncated || activeNotifyImage
+            ? "مشاهده کامل در اپ دانشجو · برای بستن کلیک کنید"
+            : "برای بستن کلیک کنید";
 
-          const cls = ["show"];
-          if (expanded) cls.push("expanded");
-          if (s.sound) cls.push("has-sound");
-          if (hasNotify) cls.push("has-notify");
-
-          if (hasNotify) {
-            cls.push(s.red ? "state-red" : s.sound ? "state-sound" : s.blue ? "state-blue" : "state-notify");
-            label.textContent = "پیام TA";
-          } else if (s.red) {
-            cls.push("state-red");
-            label.textContent = "هشدار قرمز — بررسی TA";
-          } else if (s.sound && s.blue) {
-            cls.push("state-sound");
-            label.textContent = "فراخوان TA — صدا و حاشیه آبی";
-          } else if (s.sound) {
-            cls.push("state-sound");
-            label.textContent = "صدای هشدار TA در حال پخش است";
-          } else if (s.blue) {
-            cls.push("state-blue");
-            label.textContent = "توجه! TA صفحه شما را علامت‌گذاری کرد";
-          } else if (s.online) {
-            cls.push("state-online");
-            label.textContent = "متصل";
-          } else {
-            cls.push("state-offline");
-            label.textContent = "قطع";
-          }
-          island.className = cls.join(" ");
+        if (activeNotifyImage) {
+          nimg.src = activeNotifyImage;
+          nimg.className = "show";
         } else {
-          island.className = "";
+          nimg.removeAttribute("src");
+          nimg.className = "";
         }
+
+        const cls = ["show"];
+        if (expanded) cls.push("expanded");
+        if (s.sound) cls.push("has-sound");
+        if (hasNotify) cls.push("has-notify");
+
+        if (hasNotify) {
+          cls.push(isViolation ? "state-red" : s.sound ? "state-sound" : s.blue ? "state-blue" : "state-notify");
+          label.textContent = "پیام TA";
+        } else if (isViolation) {
+          cls.push("state-red");
+          label.textContent = s.red ? "هشدار تخلف — بررسی TA" : !s.online && s.accepted ? "قطع ارتباط در آزمون" : "تخلف در حال رخ دادن";
+        } else if (s.sound && s.blue) {
+          cls.push("state-sound");
+          label.textContent = "فراخوان TA — صدا و حاشیه آبی";
+        } else if (s.sound) {
+          cls.push("state-sound");
+          label.textContent = "صدای هشدار TA در حال پخش است";
+        } else if (s.blue) {
+          cls.push("state-blue");
+          label.textContent = "توجه! TA صفحه شما را علامت‌گذاری کرد";
+        } else if (!s.accepted) {
+          cls.push("state-idle");
+          label.textContent = "وارد آزمون نشده";
+        } else if (s.phase === "pending" || s.phase === "paused" || s.phase === "ended") {
+          cls.push("state-silver");
+          label.textContent = s.phase === "pending" ? "منتظر شروع" : s.phase === "paused" ? "توقف موقت" : "پایان آزمون";
+        } else {
+          cls.push("state-online");
+          label.textContent = "متصل";
+        }
+        island.className = cls.join(" ");
       }
 
       window.__setOverlay = function (s) {
         lastState = s;
-        if (s.notify && s.notifyId && s.notifyId !== lastNotifyId) {
+        if ((s.notify || s.notifyImage) && s.notifyId && s.notifyId !== lastNotifyId) {
           lastNotifyId = s.notifyId;
-          activeNotify = s.notify;
+          activeNotify = s.notify || null;
+          activeNotifyImage = s.notifyImage || null;
+          setClickable(true);
           if (notifyTimer) clearTimeout(notifyTimer);
-          notifyTimer = setTimeout(() => {
-            activeNotify = null;
-            render(lastState);
-          }, 9000);
+          notifyTimer = setTimeout(dismissNotify, 9500);
         }
         render(s);
       };

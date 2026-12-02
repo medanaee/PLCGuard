@@ -256,11 +256,27 @@ impl TaEngine {
 
     /// Any TA: sends a notification and/or toggles blue border or mellow sound on one student's screen.
     pub fn signal_student(&self, student: &str, notify: Option<String>, blue_border: Option<bool>, sound: Option<bool>) -> R<()> {
+        self.signal_student_full(student, notify, None, blue_border, sound)
+    }
+
+    /// Any TA: sends a notification (optionally with an attached image data URL) and/or toggles blue border or sound.
+    pub fn signal_student_full(
+        &self,
+        student: &str,
+        notify: Option<String>,
+        image: Option<String>,
+        blue_border: Option<bool>,
+        sound: Option<bool>,
+    ) -> R<()> {
         let ex = self.inn.exam().ok_or("آزمونی تنظیم نشده")?;
+        let clean_img = image
+            .map(|s| s.trim().to_string())
+            .filter(|s| s.starts_with("data:image/") && s.len() <= 2 * 1024 * 1024);
         let p = TaPayload::Signal {
             cmd_id: plcguard_core::crypto::Nonce12::random().to_hex(),
             student_id: student.into(),
             notify: notify.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+            image: clean_img,
             blue_border,
             sound,
             ts_ms: now_ms(),

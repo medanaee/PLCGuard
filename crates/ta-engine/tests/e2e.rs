@@ -861,6 +861,18 @@ async fn signals_per_student_and_broadcast_deliver_and_toggle() {
             && s2.state().last_notify.as_deref() == Some("۱۰ دقیقه تا پایان آزمون")
     })
     .await;
+
+    // 4. Image notification is delivered and stored in student's notifications history
+    let img = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=".to_string();
+    central
+        .signal_student_full("810101234", Some("تصویر راهنما".into()), Some(img.clone()), None, None)
+        .unwrap();
+    wait_for("s1 gets image notification in history", || {
+        let st = s1.state();
+        st.last_notify_image.as_deref() == Some(img.as_str())
+            && st.notifications.iter().any(|n| n.text == "تصویر راهنما" && n.image.as_deref() == Some(img.as_str()))
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

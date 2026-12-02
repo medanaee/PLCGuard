@@ -11,6 +11,7 @@ struct App {
 }
 
 static OVERLAY_ON: AtomicBool = AtomicBool::new(false);
+static OVERLAY_CLICKABLE: AtomicBool = AtomicBool::new(false);
 static VPN_ON: AtomicBool = AtomicBool::new(false);
 static SOUND_ON: AtomicBool = AtomicBool::new(false);
 static LAST_NOTIFY_ID: std::sync::LazyLock<Mutex<String>> = std::sync::LazyLock::new(|| Mutex::new(String::new()));
@@ -127,10 +128,14 @@ struct OverlayPayload {
     red: bool,
     blue: bool,
     sound: bool,
+    accepted: bool,
+    phase: String,
+    violation: bool,
     sid: String,
     online: bool,
     notify_id: String,
     notify: Option<String>,
+    notify_image: Option<String>,
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -156,10 +161,14 @@ fn sync_overlay(app: &AppHandle, payload: Option<OverlayPayload>) {
         "red": p.red,
         "blue": p.blue,
         "sound": p.sound,
+        "accepted": p.accepted,
+        "phase": p.phase,
+        "violation": p.violation,
         "sid": p.sid,
         "online": p.online,
         "notifyId": p.notify_id,
         "notify": p.notify,
+        "notifyImage": p.notify_image,
     })).ok()).map(|j| format!("window.__setOverlay && window.__setOverlay({j});"));
 
     let a = app.clone();
@@ -172,7 +181,7 @@ fn sync_overlay(app: &AppHandle, payload: Option<OverlayPayload>) {
         }
         if let Some(w) = a.get_webview_window("overlay") {
             let _ = w.set_always_on_top(true);
-            let _ = w.set_ignore_cursor_events(true);
+            let _ = w.set_ignore_cursor_events(!OVERLAY_CLICKABLE.load(Ordering::SeqCst));
             #[cfg(all(unix, not(target_os = "macos")))]
             {
                 let _ = w.set_visible_on_all_workspaces(true);
@@ -254,23 +263,28 @@ async fn start_session(app: AppHandle, st: State<'_, App>, room_code: String, st
         if SOUND_ON.swap(sound_now, Ordering::SeqCst) != sound_now && sound_now {
             unmute_and_max_volume();
         }
-        let show_overlay = !s.finished && (s.accepted || s.overlay.is_some() || s.blue_border || s.sound);
-        if show_overlay {
-            sync_overlay(
-                &a,
-                Some(OverlayPayload {
-                    red: s.overlay.is_some(),
-                    blue: s.blue_border,
-                    sound: s.sound,
-                    sid: s.student_id.clone(),
-                    online: s.tas.iter().any(|t| t.connected),
-                    notify_id: s.last_notify_id.clone(),
-                    notify: s.last_notify.clone(),
-                }),
-            );
-        } else {
-            sync_overlay(&a, None);
-        }
+        let active_violation = s.overlay.is_some()
+            || !s.vpn.is_empty()
+            || !s.ai.is_empty()
+            || !s.vm.is_empty()
+            || (s.phase == "running" && s.accepted && s.firewall != "on" && !s.offline_active);
+        let phase_out = if s.finished { "ended".to_string() } else { s.phase.clone() };
+        sync_overlay(
+            &a,
+            Some(OverlayPayload {
+                red: s.overlay.is_some(),
+                blue: s.blue_border,
+                sound: sound_now,
+                accepted: s.accepted,
+                phase: phase_out,
+                violation: active_violation,
+                sid: s.student_id.clone(),
+                online: s.tas.iter().any(|t| t.connected),
+                notify_id: s.last_notify_id.clone(),
+                notify: s.last_notify.clone(),
+                notify_image: s.last_notify_image.clone(),
+            }),
+        );
         // A VPN switching on pulls the main window to the front until it is closed again.
         let vpn_on = !s.vpn.is_empty() || !s.ai.is_empty() || !s.vm.is_empty();
         if VPN_ON.swap(vpn_on, Ordering::SeqCst) != vpn_on {
@@ -311,6 +325,17 @@ fn get_state(st: State<'_, App>) -> Option<UiState> {
 
 /// Leaves the current session (allowed before the exam starts, or when rejected) so the student can edit login info.
 #[tauri::command]
+fn overlay_set_clickable(app: AppHandle, clickable: bool) {
+    OVERLAY_CLICKABLE.store(clickable, Ordering::SeqCst);
+    let a = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(w) = a.get_webview_window("overlay") {
+            let _ = w.set_ignore_cursor_events(!clickable);
+        }
+    });
+}
+
+#[tauri::command]
 async fn leave_session(app: AppHandle, st: State<'_, App>) -> Result<(), String> {
     let eng = st.engine.lock().unwrap().clone();
     if let Some(e) = eng {
@@ -321,7 +346,22 @@ async fn leave_session(app: AppHandle, st: State<'_, App>) -> Result<(), String>
         *st.engine.lock().unwrap() = None;
         e.stop().await;
     }
-    sync_overlay(&app, None);
+    sync_overlay(
+        &app,
+        Some(OverlayPayload {
+            red: false,
+            blue: false,
+            sound: false,
+            accepted: false,
+            phase: "waiting".into(),
+            violation: false,
+            sid: String::new(),
+            online: false,
+            notify_id: String::new(),
+            notify: None,
+            notify_image: None,
+        }),
+    );
     Ok(())
 }
 
@@ -609,7 +649,27 @@ fn main() {
     }
     tauri::Builder::default()
         .manage(App::default())
-        .invoke_handler(tauri::generate_handler![start_session, leave_session, get_state, relaunch_elevated, vpn_status, close_unauthorized, enable_firewall, run_selftest, request_offline, start_offline, finish_offline, stage_file_chunk, download_file, upload_file, delete_upload, refresh_my_uploads])
+        .setup(|app| {
+            let h = app.handle().clone();
+            sync_overlay(
+                &h,
+                Some(OverlayPayload {
+                    red: false,
+                    blue: false,
+                    sound: false,
+                    accepted: false,
+                    phase: "waiting".into(),
+                    violation: false,
+                    sid: String::new(),
+                    online: false,
+                    notify_id: String::new(),
+                    notify: None,
+                    notify_image: None,
+                }),
+            );
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![start_session, leave_session, overlay_set_clickable, get_state, relaunch_elevated, vpn_status, close_unauthorized, enable_firewall, run_selftest, request_offline, start_offline, finish_offline, stage_file_chunk, download_file, upload_file, delete_upload, refresh_my_uploads])
         .on_window_event(|window, event| {
             if window.label() != "main" {
                 return;

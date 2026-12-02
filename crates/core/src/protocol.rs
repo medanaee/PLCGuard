@@ -266,6 +266,8 @@ pub enum TaPayload {
         #[serde(default)]
         notify: Option<String>,
         #[serde(default)]
+        image: Option<String>,
+        #[serde(default)]
         blue_border: Option<bool>,
         #[serde(default)]
         sound: Option<bool>,

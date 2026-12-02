@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { QueryClient, QueryClientProvider, useMutation, useQuery } from "@tanstack/react-query";
 import { Badge, Button, Card, CardContent, CardHeader, CardTitle, Input, Label, cn } from "@plcguard/ui";
-import { ArrowRight, Download, Lock, ShieldAlert, ShieldCheck, Trash2, Upload, Wifi, WifiOff, XCircle } from "lucide-react";
+import { ArrowRight, Bell, Download, Lock, ShieldAlert, ShieldCheck, Trash2, Upload, Wifi, WifiOff, XCircle } from "lucide-react";
 import { useStore, type UiState } from "./store";
 
 const qc = new QueryClient();
@@ -622,6 +622,56 @@ function FilesCards({ s }: { s: UiState }) {
   );
 }
 
+function NotificationsCard({ s }: { s: UiState }) {
+  const [zoom, setZoom] = useState<string | null>(null);
+  const items = s.notifications ?? [];
+  return (
+    <>
+      <Card>
+        <CardHeader>
+          <CardTitle className="flex items-center gap-1.5">
+            <Bell className="size-4 text-primary" /> نوتیفیکیشن‌ها و پیام‌های TA
+          </CardTitle>
+          <Badge tone={items.length > 0 ? "info" : "neutral"}>{items.length}</Badge>
+        </CardHeader>
+        <CardContent className="space-y-2 py-2">
+          {items.length === 0 ? (
+            <p className="text-xs text-muted-foreground">هنوز پیامی دریافت نشده است.</p>
+          ) : (
+            <div className="max-h-72 space-y-2 overflow-y-auto pr-0.5">
+              {items.map((n) => (
+                <div key={n.id} className="rounded-md border bg-muted/40 p-2.5 text-xs space-y-1.5">
+                  <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                    <span className="font-semibold text-primary">پیام TA</span>
+                    <span className="num">{new Date(n.ts_ms).toLocaleTimeString("fa-IR", { hour12: false })}</span>
+                  </div>
+                  {n.text && <p className="whitespace-pre-wrap break-words leading-relaxed">{n.text}</p>}
+                  {n.image && (
+                    <img
+                      src={n.image}
+                      alt="پیوست TA"
+                      className="max-h-44 w-auto cursor-zoom-in rounded-md border object-contain"
+                      onClick={() => setZoom(n.image)}
+                    />
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </CardContent>
+      </Card>
+      {zoom && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4"
+          onClick={() => setZoom(null)}
+        >
+          <img src={zoom} alt="بزرگ‌نمایی" className="max-h-[90vh] max-w-[92vw] rounded-lg border object-contain" />
+        </div>
+      )}
+    </>
+  );
+}
+
 // ------------------------------------------------------------------- status
 
 function Status({ s }: { s: UiState }) {
@@ -699,6 +749,8 @@ function Status({ s }: { s: UiState }) {
       </Card>
 
       {!s.finished && <FilesCards s={s} />}
+
+      <NotificationsCard s={s} />
 
       {s.violations > 0 && (
         <Card>

@@ -1063,6 +1063,7 @@ impl TaEngine {
             return Err("ابتدا لیست دانشجوها را وارد کنید".into());
         }
         self.publish(&ex, TaPayload::State { version, phase: Phase::Running, start_ms: Some(now_ms()), end_ms: None, paused_ms: 0, pause_start_ms: None });
+        let _ = self.signal_student("*", Some("آزمون شروع شد! موفق باشید.".into()), None, None);
         Ok(())
     }
 
@@ -1080,6 +1081,7 @@ impl TaEngine {
             &ex,
             TaPayload::State { version, phase: Phase::Paused, start_ms, end_ms: None, paused_ms, pause_start_ms: Some(now_ms()) },
         );
+        let _ = self.signal_student("*", Some("آزمون به‌صورت موقت متوقف شد.".into()), None, None);
         Ok(())
     }
 
@@ -1099,6 +1101,7 @@ impl TaEngine {
             &ex,
             TaPayload::State { version, phase: Phase::Running, start_ms, end_ms: None, paused_ms: paused_ms + added, pause_start_ms: None },
         );
+        let _ = self.signal_student("*", Some("آزمون از سر گرفته شد.".into()), None, None);
         Ok(())
     }
 

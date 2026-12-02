@@ -37,6 +37,7 @@ export function Files({ s }: { s: Snapshot }) {
   const [maxMb, setMaxMb] = useState(String(s.max_upload_mb || 20));
   const [msg, setMsg] = useState<string | null>(null);
   const [busyAdd, setBusyAdd] = useState(false);
+  const [notifyNewFile, setNotifyNewFile] = useState(true);
   const fileRef = useRef<HTMLInputElement>(null);
   const central = s.is_central;
 
@@ -96,11 +97,20 @@ export function Files({ s }: { s: Snapshot }) {
     setBusyAdd(true);
     setMsg(null);
     try {
+      const addedNames: string[] = [];
       for (const f of Array.from(list)) {
         const path = await stageFile(f);
         await invoke("add_shared_file", { name: f.name, path });
+        addedNames.push(f.name);
       }
-      setMsg(`${list.length} فایل به مخزن دانلود اضافه شد`);
+      if (notifyNewFile && addedNames.length > 0) {
+        const text =
+          addedNames.length === 1
+            ? `فایل جدید اضافه شد: ${addedNames[0]}`
+            : `${addedNames.length} فایل جدید اضافه شد: ${addedNames.join("، ")}`;
+        await invoke("signal_student", { student: "*", notify: text, image: null, blueBorder: null, sound: null }).catch(() => {});
+      }
+      setMsg(`${list.length} فایل به مخزن دانلود اضافه شد${notifyNewFile ? " و نوتیف ارسال شد" : ""}`);
     } catch (e) {
       setMsg(String(e));
     }
@@ -140,6 +150,15 @@ export function Files({ s }: { s: Snapshot }) {
               <Button variant="outline" size="sm" disabled={busyAdd} onClick={() => fileRef.current?.click()}>
                 <FolderUp className="size-3.5" /> {busyAdd ? "در حال افزودن…" : "افزودن فایل به مخزن"}
               </Button>
+              <label className="flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground select-none">
+                <input
+                  type="checkbox"
+                  checked={notifyNewFile}
+                  onChange={(e) => setNotifyNewFile(e.target.checked)}
+                  className="size-3.5 accent-primary"
+                />
+                ارسال نوتیفیکیشن برای فایل جدید
+              </label>
             </div>
           )}
           <div className="divide-y rounded-md border">

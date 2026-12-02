@@ -4,6 +4,7 @@ export interface TaLink { addr: string; name: string; connected: boolean; error:
 export interface SharedFileMeta { id: string; name: string; size: number; sha256: string }
 export interface UploadedFileMeta { id: string; student_id: string; name: string; size: number; ts_ms: number; sha256: string }
 export interface TransferStatus { name: string; phase: string; queue_pos: number; pct: number; detail: string }
+export interface NotifyItem { id: string; ts_ms: number; text: string; image: string | null }
 export interface UiState {
   student_id: string;
   phase: "waiting" | "pending" | "running" | "paused" | "ended";
@@ -41,6 +42,8 @@ export interface UiState {
   sound: boolean;
   last_notify_id: string;
   last_notify: string | null;
+  last_notify_image: string | null;
+  notifications: NotifyItem[];
 }
 
 interface Store {

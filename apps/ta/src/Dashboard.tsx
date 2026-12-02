@@ -2,13 +2,14 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useMutation } from "@tanstack/react-query";
 import { createColumnHelper, flexRender, getCoreRowModel, getSortedRowModel, useReactTable, type SortingState } from "@tanstack/react-table";
-import { AlertTriangle, Bell, Copy, Download, Eraser, Monitor, Pause, Play, Square, Users, Volume2, VolumeX } from "lucide-react";
+import { AlertTriangle, Bell, Copy, Download, Eraser, ImagePlus, Monitor, Pause, Play, Square, Users, Volume2, VolumeX, X } from "lucide-react";
 import { Badge, Button, Card, CardContent, CardHeader, CardTitle, Input, Label, Textarea, cn } from "@plcguard/ui";
 import { Settings } from "./Settings";
 import { Defaults } from "./Defaults";
 import { Files } from "./Files";
 import { StudentPage } from "./StudentPage";
 import { useStore, type Alert, type Snapshot, type StudentRow } from "./store";
+import { compressImageFile } from "./imageUtil";
 
 const STATUS: Record<string, { label: string; tone: "ok" | "warn" | "danger" | "info" | "neutral"; rank: number }> = {
   violation: { label: "تخلف", tone: "danger", rank: 0 },
@@ -65,8 +66,18 @@ function Header({ s }: { s: Snapshot }) {
   const resume = useMutation({ mutationFn: () => invoke("resume_exam") });
   const end = useMutation({ mutationFn: () => invoke("end_exam") });
   const clearAll = useMutation({ mutationFn: () => invoke("clear_overlay", { student: null }) });
+  const [notifyModal, setNotifyModal] = useState(false);
+  const [broadcastText, setBroadcastText] = useState("");
+  const [broadcastImg, setBroadcastImg] = useState<string | null>(null);
+  const broadcastImgRef = useRef<HTMLInputElement>(null);
   const notifyAll = useMutation({
-    mutationFn: (text: string) => invoke("signal_student", { student: "*", notify: text, blueBorder: null, sound: null }),
+    mutationFn: (v: { text?: string; image?: string | null }) =>
+      invoke("signal_student", { student: "*", notify: v.text ?? null, image: v.image ?? null, blueBorder: null, sound: null }),
+    onSuccess: () => {
+      setBroadcastText("");
+      setBroadcastImg(null);
+      setNotifyModal(false);
+    },
   });
   const [copiedAddr, setCopiedAddr] = useState<string | null>(null);
   const online = s.students.filter((x) => x.status === "online").length;
@@ -105,14 +116,7 @@ function Header({ s }: { s: Snapshot }) {
           )}
         </div>
         <div className="mr-auto flex flex-wrap gap-2">
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => {
-              const text = prompt("متن نوتیفیکیشن همگانی برای همه دانشجوها:");
-              if (text && text.trim()) notifyAll.mutate(text.trim());
-            }}
-          >
+          <Button variant="outline" size="sm" onClick={() => setNotifyModal(true)}>
             <Bell className="size-3.5" /> نوتیف به همه
           </Button>
           <Button variant="outline" size="sm" onClick={() => clearAll.mutate()}>
@@ -158,6 +162,65 @@ function Header({ s }: { s: Snapshot }) {
           <span className="num text-muted-foreground">:{s.listen_port}</span>
         )}
       </div>
+      {notifyModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" onClick={() => setNotifyModal(false)}>
+          <div className="w-full max-w-md space-y-3 rounded-lg border bg-card p-4" onClick={(e) => e.stopPropagation()}>
+            <div className="flex items-center justify-between">
+              <div className="text-sm font-semibold">ارسال نوتیفیکیشن همگانی به همه دانشجوها</div>
+              <button type="button" className="text-muted-foreground hover:text-foreground" onClick={() => setNotifyModal(false)}>
+                <X className="size-4" />
+              </button>
+            </div>
+            <Textarea
+              rows={3}
+              placeholder="متن پیام برای همه‌ی دانشجوها…"
+              value={broadcastText}
+              onChange={(e) => setBroadcastText(e.target.value)}
+            />
+            <div className="flex items-center gap-2">
+              <input
+                ref={broadcastImgRef}
+                type="file"
+                accept="image/*"
+                className="hidden"
+                onChange={async (e) => {
+                  const f = e.target.files?.[0];
+                  if (f) {
+                    try {
+                      setBroadcastImg(await compressImageFile(f));
+                    } catch {}
+                  }
+                  e.target.value = "";
+                }}
+              />
+              <Button size="sm" variant="outline" onClick={() => broadcastImgRef.current?.click()}>
+                <ImagePlus className="size-3.5" /> پیوست عکس (اختیاری)
+              </Button>
+              <Button
+                size="sm"
+                className="mr-auto"
+                disabled={(!broadcastText.trim() && !broadcastImg) || notifyAll.isPending}
+                onClick={() => notifyAll.mutate({ text: broadcastText.trim() || undefined, image: broadcastImg })}
+              >
+                <Bell className="size-3.5" /> ارسال به همه
+              </Button>
+            </div>
+            {broadcastImg && (
+              <div className="relative inline-block">
+                <img src={broadcastImg} alt="پیش‌نمایش" className="max-h-36 rounded-md border object-contain" />
+                <button
+                  type="button"
+                  className="absolute -left-2 -top-2 rounded-full bg-danger p-0.5 text-white"
+                  onClick={() => setBroadcastImg(null)}
+                  title="حذف تصویر"
+                >
+                  <X className="size-3.5" />
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
     </header>
   );
 }

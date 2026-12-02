@@ -53,6 +53,14 @@ pub struct TaLink {
 }
 
 #[derive(Clone, Debug, Serialize, Default)]
+pub struct NotifyItem {
+    pub id: String,
+    pub ts_ms: i64,
+    pub text: String,
+    pub image: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Default)]
 pub struct UiState {
     pub student_id: String,
     pub phase: String, // "waiting" | "pending" | "running" | "ended"
@@ -101,6 +109,9 @@ pub struct UiState {
     /// Latest direct notification from a TA.
     pub last_notify_id: String,
     pub last_notify: Option<String>,
+    pub last_notify_image: Option<String>,
+    /// Chronological notification history (newest first) saved for the student UI.
+    pub notifications: Vec<NotifyItem>,
 }
 
 type Sink = Arc<dyn Fn(UiState) + Send + Sync>;
@@ -262,7 +273,7 @@ impl Shared {
                     self.update_ui(|u| u.offline_allowed = allow);
                 }
             }
-            TaPayload::Signal { cmd_id, student_id, notify, blue_border, sound, ts_ms } => {
+            TaPayload::Signal { cmd_id, student_id, notify, image, blue_border, sound, ts_ms } => {
                 let for_me = student_id.is_empty() || student_id == "*" || student_id == self.cfg.student_id;
                 if for_me && (now_ms() - ts_ms).abs() < 10 * 60 * 1000 && self.seen_cmds.lock().unwrap_or_else(|e| e.into_inner()).insert(cmd_id.clone()) {
                     self.update_ui(|u| {
@@ -272,10 +283,24 @@ impl Shared {
                         if let Some(s) = sound {
                             u.sound = s;
                         }
-                        if let Some(msg) = notify {
-                            if !msg.trim().is_empty() {
-                                u.last_notify_id = cmd_id;
-                                u.last_notify = Some(msg);
+                        let clean_msg = notify.map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
+                        let clean_img = image.filter(|s| s.starts_with("data:image/"));
+                        if clean_msg.is_some() || clean_img.is_some() {
+                            let text = clean_msg.clone().unwrap_or_else(|| "تصویر از طرف TA".into());
+                            u.last_notify_id = cmd_id.clone();
+                            u.last_notify = Some(text.clone());
+                            u.last_notify_image = clean_img.clone();
+                            u.notifications.insert(
+                                0,
+                                NotifyItem {
+                                    id: cmd_id,
+                                    ts_ms,
+                                    text,
+                                    image: clean_img,
+                                },
+                            );
+                            if u.notifications.len() > 100 {
+                                u.notifications.truncate(100);
                             }
                         }
                     });

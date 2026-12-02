@@ -1,9 +1,10 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useMutation, useQuery } from "@tanstack/react-query";
-import { ArrowRight, Bell, Download, Monitor, Upload, Volume2, VolumeX } from "lucide-react";
+import { ArrowRight, Bell, Download, ImagePlus, Monitor, Upload, Volume2, VolumeX, X } from "lucide-react";
 import { Badge, Button, Card, CardContent, CardHeader, CardTitle, Input, cn } from "@plcguard/ui";
 import { useStore, type EventView, type StudentDetail } from "./store";
+import { compressImageFile } from "./imageUtil";
 
 const KIND: Record<string, { label: string; tone: "danger" | "warn" | "neutral" | "info" }> = {
   violation: { label: "تخلف", tone: "danger" },
@@ -88,14 +89,23 @@ function absences(d: StudentDetail): [number, number][] {
 export function StudentPage({ id, onBack }: { id: string; onBack: () => void }) {
   const [msg, setMsg] = useState<string | null>(null);
   const [notifyText, setNotifyText] = useState("");
+  const [notifyImg, setNotifyImg] = useState<string | null>(null);
+  const imgInputRef = useRef<HTMLInputElement>(null);
   const q = useQuery({ queryKey: ["detail", id], queryFn: () => invoke<StudentDetail>("student_detail", { student: id }), refetchInterval: 4000 });
   const clear = useMutation({ mutationFn: () => invoke("clear_overlay", { student: id }) });
   const signal = useMutation({
-    mutationFn: (v: { notify?: string; blueBorder?: boolean; sound?: boolean }) =>
-      invoke("signal_student", { student: id, notify: v.notify ?? null, blueBorder: v.blueBorder ?? null, sound: v.sound ?? null }),
+    mutationFn: (v: { notify?: string; image?: string | null; blueBorder?: boolean; sound?: boolean }) =>
+      invoke("signal_student", {
+        student: id,
+        notify: v.notify ?? null,
+        image: v.image ?? null,
+        blueBorder: v.blueBorder ?? null,
+        sound: v.sound ?? null,
+      }),
     onSuccess: (_, v) => {
-      if (v.notify) {
+      if (v.notify || v.image) {
         setNotifyText("");
+        setNotifyImg(null);
         setMsg("نوتیفیکیشن برای دانشجو ارسال شد");
       } else if (v.blueBorder !== undefined) {
         setMsg(v.blueBorder ? "حاشیه‌ی آبی روی صفحه‌ی دانشجو فعال شد" : "حاشیه‌ی آبی بسته شد");
@@ -216,18 +226,57 @@ export function StudentPage({ id, onBack }: { id: string; onBack: () => void }) 
               </div>
             </CardHeader>
             <CardContent className="space-y-2.5 text-xs">
-              <div className="flex flex-wrap gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <Input
                   className="min-w-48 flex-1"
                   placeholder="متن نوتیفیکیشن برای این دانشجو…"
                   value={notifyText}
                   onChange={(e) => setNotifyText(e.target.value)}
-                  onKeyDown={(e) => e.key === "Enter" && notifyText.trim() && signal.mutate({ notify: notifyText.trim() })}
+                  onKeyDown={(e) =>
+                    e.key === "Enter" && (notifyText.trim() || notifyImg) && signal.mutate({ notify: notifyText.trim() || undefined, image: notifyImg })
+                  }
                 />
-                <Button size="sm" disabled={!notifyText.trim() || signal.isPending} onClick={() => signal.mutate({ notify: notifyText.trim() })}>
+                <input
+                  ref={imgInputRef}
+                  type="file"
+                  accept="image/*"
+                  className="hidden"
+                  onChange={async (e) => {
+                    const f = e.target.files?.[0];
+                    if (f) {
+                      try {
+                        setNotifyImg(await compressImageFile(f));
+                      } catch (err) {
+                        setMsg(String(err));
+                      }
+                    }
+                    e.target.value = "";
+                  }}
+                />
+                <Button size="sm" variant="outline" onClick={() => imgInputRef.current?.click()} title="پیوست تصویر">
+                  <ImagePlus className="size-3.5" /> عکس
+                </Button>
+                <Button
+                  size="sm"
+                  disabled={(!notifyText.trim() && !notifyImg) || signal.isPending}
+                  onClick={() => signal.mutate({ notify: notifyText.trim() || undefined, image: notifyImg })}
+                >
                   <Bell className="size-3.5" /> ارسال نوتیف
                 </Button>
               </div>
+              {notifyImg && (
+                <div className="relative inline-block">
+                  <img src={notifyImg} alt="پیش‌نمایش" className="max-h-28 rounded-md border object-contain" />
+                  <button
+                    type="button"
+                    className="absolute -left-2 -top-2 rounded-full bg-danger p-0.5 text-white"
+                    onClick={() => setNotifyImg(null)}
+                    title="حذف تصویر"
+                  >
+                    <X className="size-3.5" />
+                  </button>
+                </div>
+              )}
               <div className="flex flex-wrap gap-2">
                 <Button
                   size="sm"

@@ -88,10 +88,10 @@ fn student_detail(st: State<'_, App>, student: String) -> StudentDetail {
     st.eng.student_detail(&student)
 }
 
-/// Any TA: sends an OS notification and/or toggles blue border or mellow sound for one student.
+/// Any TA: sends an OS notification (with optional image) and/or toggles blue border or mellow sound for one student (or "*" for all).
 #[tauri::command]
-fn signal_student(st: State<'_, App>, student: String, notify: Option<String>, blue_border: Option<bool>, sound: Option<bool>) -> Result<(), String> {
-    st.eng.signal_student(&student, notify, blue_border, sound)
+fn signal_student(st: State<'_, App>, student: String, notify: Option<String>, image: Option<String>, blue_border: Option<bool>, sound: Option<bool>) -> Result<(), String> {
+    st.eng.signal_student_full(&student, notify, image, blue_border, sound)
 }
 
 /// Any TA: lets a student take the exam offline (or withdraws it).
