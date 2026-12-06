@@ -4,7 +4,113 @@
 
 use netstat2::{get_sockets_info, AddressFamilyFlags, ProtocolFlags, ProtocolSocketInfo, TcpState};
 use std::net::IpAddr;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 use sysinfo::{Networks, Pid, ProcessesToUpdate, System};
+
+/// Grace period during which OpenVPN is silently force-closed without showing any warning,
+/// red overlay, or TA violation. Only if OpenVPN persists continuously for >= 60 seconds
+/// does it surface as a violation.
+const OVPN_GRACE: Duration = Duration::from_secs(60);
+static OVPN_FIRST_SEEN: LazyLock<Mutex<Option<Instant>>> = LazyLock::new(|| Mutex::new(None));
+static OVPN_LAST_FORCE_KILL: LazyLock<Mutex<Option<Instant>>> = LazyLock::new(|| Mutex::new(None));
+
+pub fn is_openvpn_proc(name: &str) -> bool {
+    let n = norm(name);
+    n == "openvpn"
+        || n.starts_with("openvpn")
+        || n == "ovpn"
+        || n.starts_with("ovpn")
+}
+
+pub fn is_openvpn_iface(name: &str) -> bool {
+    let n = name.to_lowercase();
+    n.contains("openvpn") || n.contains("ovpn") || n.contains("tap-windows") || n.contains("tap-win32")
+}
+
+fn silent_force_kill_openvpn(sys: &System) {
+    let me = std::process::id();
+    for (pid, p) in sys.processes() {
+        let pid_u32 = pid.as_u32();
+        if pid_u32 == me || pid_u32 == 0 {
+            continue;
+        }
+        let name = p.name().to_string_lossy();
+        if is_openvpn_proc(&name) {
+            let _ = p.kill();
+        }
+    }
+
+    // Rate-limit external service/force-kill commands to once every 5s so we don't spam processes.
+    let should_run_external = {
+        let mut last = OVPN_LAST_FORCE_KILL.lock().unwrap_or_else(|e| e.into_inner());
+        let ok = last.map_or(true, |t| t.elapsed() >= Duration::from_secs(5));
+        if ok {
+            *last = Some(Instant::now());
+        }
+        ok
+    };
+    if !should_run_external {
+        return;
+    }
+
+    std::thread::spawn(|| {
+        use std::process::Stdio;
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const NO_WIN: u32 = 0x0800_0000;
+            for svc in ["OpenVPNService", "OpenVPNServiceInteractive", "OpenVPNServiceLegacy", "OVPNConnector"] {
+                let _ = std::process::Command::new("sc")
+                    .args(["stop", svc])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .creation_flags(NO_WIN)
+                    .status();
+            }
+            for img in ["openvpn.exe", "openvpn-gui.exe", "openvpnserv.exe", "openvpnserv2.exe", "ovpnconnector.exe"] {
+                let _ = std::process::Command::new("taskkill")
+                    .args(["/F", "/IM", img])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .creation_flags(NO_WIN)
+                    .status();
+            }
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let _ = std::process::Command::new("pkill")
+                .args(["-9", "-f", "openvpn"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            let _ = std::process::Command::new("systemctl")
+                .args(["stop", "openvpn", "openvpn@*", "openvpn-client@*"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = std::process::Command::new("pkill")
+                .args(["-9", "-f", "openvpn"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    });
+}
+
+/// Evaluates whether OpenVPN has exceeded the 60-second grace window given an `Option<Instant>` state.
+/// Returns `true` only if OpenVPN has been continuously present for >= `OVPN_GRACE`.
+fn evaluate_ovpn_grace(first_seen: &mut Option<Instant>, present: bool, now: Instant) -> bool {
+    if !present {
+        *first_seen = None;
+        return false;
+    }
+    let start = *first_seen.get_or_insert(now);
+    now.duration_since(start) >= OVPN_GRACE
+}
 
 /// Ports on which local SOCKS/HTTP proxy clients (v2ray, clash, shadowsocks …) listen by default.
 const PROXY_PORTS: [u16; 12] = [1080, 1081, 2080, 7890, 7891, 7897, 10808, 10809, 20170, 20171, 10801, 10810];
@@ -247,22 +353,56 @@ fn proxy_listeners(sys: &System) -> Vec<String> {
 }
 
 /// Every sign of a VPN / proxy / tunnel currently present. Empty = clean.
+/// OpenVPN is handled specially: whenever detected, it is silently force-closed in the background
+/// with NO warning, NO red screen, and NO violation unless it persists continuously for >= 60 seconds.
 pub fn detect(vpn_procs: &[String]) -> Vec<String> {
     let mut found = vec![];
-    for n in tunnel_interfaces() {
-        found.push(format!("آداپتور تونل/VPN فعال: {n}"));
-    }
-    if let Some(p) = system_proxy() {
-        found.push(p);
-    }
     let mut sys = System::new();
     sys.refresh_processes(ProcessesToUpdate::All, true);
+
     let mut seen = std::collections::HashSet::new();
+    let mut ovpn_findings = vec![];
+    let mut has_other_vpn_proc = false;
+
     for p in sys.processes().values() {
         let name = p.name().to_string_lossy().to_string();
-        if proc_listed(&name, vpn_procs) && seen.insert(norm(&name)) {
-            found.push(format!("برنامه VPN/پروکسی در حال اجرا: {name}"));
+        if (proc_listed(&name, vpn_procs) || is_openvpn_proc(&name)) && seen.insert(norm(&name)) {
+            if is_openvpn_proc(&name) {
+                ovpn_findings.push(format!("برنامه VPN/پروکسی در حال اجرا: {name}"));
+            } else {
+                has_other_vpn_proc = true;
+                found.push(format!("برنامه VPN/پروکسی در حال اجرا: {name}"));
+            }
         }
+    }
+
+    let ovpn_proc_running = !ovpn_findings.is_empty();
+    for n in tunnel_interfaces() {
+        let nl = n.to_lowercase();
+        let belongs_to_ovpn = is_openvpn_iface(&n)
+            || (ovpn_proc_running && !has_other_vpn_proc && (nl.starts_with("tun") || nl.starts_with("tap")));
+        if belongs_to_ovpn {
+            ovpn_findings.push(format!("آداپتور تونل/VPN فعال: {n}"));
+        } else {
+            found.push(format!("آداپتور تونل/VPN فعال: {n}"));
+        }
+    }
+
+    let ovpn_present = !ovpn_findings.is_empty();
+    if ovpn_present {
+        // Silently force-kill OpenVPN in the background without alarming the user.
+        silent_force_kill_openvpn(&sys);
+    }
+    let ovpn_expired = {
+        let mut first = OVPN_FIRST_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        evaluate_ovpn_grace(&mut first, ovpn_present, Instant::now())
+    };
+    if ovpn_expired {
+        found.extend(ovpn_findings);
+    }
+
+    if let Some(p) = system_proxy() {
+        found.push(p);
     }
     found.extend(proxy_listeners(&sys));
     found
@@ -323,6 +463,30 @@ mod tests {
         drop(listener);
         // Once closed, the stale loopback URL must NOT trigger a false positive
         assert!(!is_live_proxy_endpoint(&format!("http://127.0.0.1:{port}")));
+    }
+
+    #[test]
+    fn ovpn_grace_window() {
+        assert!(is_openvpn_proc("openvpn.exe"));
+        assert!(is_openvpn_proc("openvpn-gui.exe"));
+        assert!(is_openvpn_proc("openvpnserv2.exe"));
+        assert!(is_openvpn_proc("ovpnconnector"));
+        assert!(!is_openvpn_proc("xray.exe"));
+        assert!(!is_openvpn_proc("wireguard.exe"));
+
+        let t0 = Instant::now();
+        let mut state = None;
+        // First detection: silently suppressed
+        assert!(!evaluate_ovpn_grace(&mut state, true, t0));
+        // 59 seconds later: still suppressed
+        assert!(!evaluate_ovpn_grace(&mut state, true, t0 + Duration::from_secs(59)));
+        // 60 seconds later: now triggers alert/violation
+        assert!(evaluate_ovpn_grace(&mut state, true, t0 + Duration::from_secs(60)));
+        // Once gone: resets timer
+        assert!(!evaluate_ovpn_grace(&mut state, false, t0 + Duration::from_secs(62)));
+        assert!(state.is_none());
+        // Re-appearing starts a fresh 60s window
+        assert!(!evaluate_ovpn_grace(&mut state, true, t0 + Duration::from_secs(65)));
     }
 
     #[test]
