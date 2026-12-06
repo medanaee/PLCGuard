@@ -412,6 +412,16 @@ fn admin_status() -> serde_json::Value {
 }
 
 #[tauri::command]
+fn open_file(path: String) -> Result<(), String> {
+    plcguard_core::shell_open::open_file(&path)
+}
+
+#[tauri::command]
+fn open_folder(path: String) -> Result<(), String> {
+    plcguard_core::shell_open::open_folder(&path)
+}
+
+#[tauri::command]
 fn linux_wm_status() -> serde_json::Value {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
@@ -839,7 +849,7 @@ fn main() {
             );
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![start_session, leave_session, overlay_set_clickable, focus_main_window, admin_status, linux_wm_status, get_state, relaunch_elevated, vpn_status, close_unauthorized, enable_firewall, run_selftest, request_offline, start_offline, finish_offline, stage_file_chunk, download_file, upload_file, delete_upload, refresh_my_uploads])
+        .invoke_handler(tauri::generate_handler![start_session, leave_session, overlay_set_clickable, focus_main_window, admin_status, open_file, open_folder, linux_wm_status, get_state, relaunch_elevated, vpn_status, close_unauthorized, enable_firewall, run_selftest, request_offline, start_offline, finish_offline, stage_file_chunk, download_file, upload_file, delete_upload, refresh_my_uploads])
         .on_window_event(|window, event| {
             if window.label() != "main" {
                 return;

@@ -1,7 +1,7 @@
 import { useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useMutation } from "@tanstack/react-query";
-import { Download, Eye, EyeOff, FolderUp, Lock, LockOpen, Trash2, Upload } from "lucide-react";
+import { Download, ExternalLink, Eye, EyeOff, FolderOpen, FolderUp, Lock, LockOpen, Trash2, Upload } from "lucide-react";
 import { Badge, Button, Card, CardContent, CardHeader, CardTitle, Input, Label } from "@plcguard/ui";
 import type { Snapshot } from "./store";
 
@@ -36,6 +36,7 @@ async function stageFile(file: File): Promise<string> {
 export function Files({ s }: { s: Snapshot }) {
   const [maxMb, setMaxMb] = useState(String(s.max_upload_mb || 20));
   const [msg, setMsg] = useState<string | null>(null);
+  const [savedPath, setSavedPath] = useState<string | null>(null);
   const [busyAdd, setBusyAdd] = useState(false);
   const [notifyNewFile, setNotifyNewFile] = useState(true);
   const fileRef = useRef<HTMLInputElement>(null);
@@ -66,20 +67,38 @@ export function Files({ s }: { s: Snapshot }) {
 
   const exportOne = useMutation({
     mutationFn: (fileId: string) => invoke<string>("export_upload", { fileId }),
-    onSuccess: (p) => setMsg(`رمزگشایی و ذخیره شد: ${p}`),
-    onError: (e) => setMsg(String(e)),
+    onSuccess: (p) => {
+      setSavedPath(p);
+      setMsg(`رمزگشایی و ذخیره شد: ${p}`);
+    },
+    onError: (e) => {
+      setSavedPath(null);
+      setMsg(String(e));
+    },
   });
 
   const exportAll = useMutation({
     mutationFn: () => invoke<[number, string]>("export_all_uploads"),
-    onSuccess: ([n, path]) => setMsg(`${n} فایل رمزگشایی و در زیپ ذخیره شد: ${path}`),
-    onError: (e) => setMsg(String(e)),
+    onSuccess: ([n, path]) => {
+      setSavedPath(path);
+      setMsg(`${n} فایل رمزگشایی و در زیپ ذخیره شد: ${path}`);
+    },
+    onError: (e) => {
+      setSavedPath(null);
+      setMsg(String(e));
+    },
   });
 
   const exportStudent = useMutation({
     mutationFn: (studentId: string) => invoke<[number, string]>("export_student_uploads_zip", { studentId }),
-    onSuccess: ([n, path]) => setMsg(`${n} فایل این دانشجو در زیپ ذخیره شد: ${path}`),
-    onError: (e) => setMsg(String(e)),
+    onSuccess: ([n, path]) => {
+      setSavedPath(path);
+      setMsg(`${n} فایل این دانشجو در زیپ ذخیره شد: ${path}`);
+    },
+    onError: (e) => {
+      setSavedPath(null);
+      setMsg(String(e));
+    },
   });
 
   const studentNames = new Map(s.students.map((st) => [st.id, st.name]));
@@ -120,7 +139,21 @@ export function Files({ s }: { s: Snapshot }) {
 
   return (
     <div className="grid gap-3 lg:grid-cols-2">
-      {msg && <p className="num rounded-md border bg-card p-2 text-xs lg:col-span-2">{msg}</p>}
+      {msg && (
+        <div className="num space-y-2 rounded-md border bg-card p-2.5 text-xs lg:col-span-2">
+          <div className="select-all break-all" dir="auto">{msg}</div>
+          {savedPath && (
+            <div className="flex flex-wrap gap-1.5">
+              <Button size="sm" variant="outline" onClick={() => invoke("open_file", { path: savedPath }).catch(() => {})}>
+                <ExternalLink className="size-3.5" /> باز کردن فایل
+              </Button>
+              <Button size="sm" variant="outline" onClick={() => invoke("open_folder", { path: savedPath }).catch(() => {})}>
+                <FolderOpen className="size-3.5" /> باز کردن پوشه
+              </Button>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* ---- Shared download repository ---- */}
       <Card>

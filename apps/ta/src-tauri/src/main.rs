@@ -58,6 +58,16 @@ fn delete_roster_preset(st: State<'_, App>, id: String) -> Vec<SavedRoster> {
 }
 
 #[tauri::command]
+fn open_file(path: String) -> Result<(), String> {
+    plcguard_core::shell_open::open_file(&path)
+}
+
+#[tauri::command]
+fn open_folder(path: String) -> Result<(), String> {
+    plcguard_core::shell_open::open_folder(&path)
+}
+
+#[tauri::command]
 fn admin_status(st: State<'_, App>) -> serde_json::Value {
     let port = st.eng.listen_port();
     serde_json::json!({
@@ -587,7 +597,7 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            admin_status, fix_firewall, relaunch_elevated,
+            admin_status, fix_firewall, relaunch_elevated, open_file, open_folder,
             get_snapshot, default_allowlist, save_default_allowlist, default_params, save_default_params, saved_rosters, save_roster_preset, delete_roster_preset, student_detail, signal_student, grant_offline, save_offline_log, create_exam, join_exam, cancel_join, decide_join, update_spec, refresh_required_bssid, set_roster, append_roster, start_exam, pause_exam, resume_exam, end_exam, clear_overlay, add_peer, reset_exam, save_export,
             stage_file_chunk, add_shared_file, remove_shared_file, set_files_visible, set_uploads_open, set_max_upload_mb, export_upload, export_all_uploads, export_student_uploads_zip, export_student_report_zip, export_student_all_zip, export_all_data_zip, export_reports_zip
         ])

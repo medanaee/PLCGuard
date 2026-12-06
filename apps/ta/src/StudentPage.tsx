@@ -1,7 +1,7 @@
 import { useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useMutation, useQuery } from "@tanstack/react-query";
-import { ArrowRight, Bell, Download, Eye, ImagePlus, Monitor, Pencil, Upload, Volume2, VolumeX, X } from "lucide-react";
+import { ArrowRight, Bell, Download, ExternalLink, Eye, FolderOpen, ImagePlus, Monitor, Pencil, Upload, Volume2, VolumeX, X } from "lucide-react";
 import { Badge, Button, Card, CardContent, CardHeader, CardTitle, Markdown, Textarea, cn } from "@plcguard/ui";
 import { useStore, type EventView, type StudentDetail } from "./store";
 import { compressImageFile } from "./imageUtil";
@@ -103,6 +103,7 @@ function absences(d: StudentDetail): [number, number][] {
 
 export function StudentPage({ id, onBack }: { id: string; onBack: () => void }) {
   const [msg, setMsg] = useState<string | null>(null);
+  const [savedPath, setSavedPath] = useState<string | null>(null);
   const [notifyText, setNotifyText] = useState("");
   const [notifyImg, setNotifyImg] = useState<string | null>(null);
   const [notifyPreview, setNotifyPreview] = useState(false);
@@ -139,28 +140,58 @@ export function StudentPage({ id, onBack }: { id: string; onBack: () => void }) 
   });
   const saveLog = useMutation({
     mutationFn: () => invoke<string>("save_offline_log", { student: id }),
-    onSuccess: (p) => setMsg(`لاگ رمزگشایی و ذخیره شد: ${p}`),
-    onError: (e) => setMsg(String(e)),
+    onSuccess: (p) => {
+      setSavedPath(p);
+      setMsg(`لاگ رمزگشایی و ذخیره شد: ${p}`);
+    },
+    onError: (e) => {
+      setSavedPath(null);
+      setMsg(String(e));
+    },
   });
   const exportOneFile = useMutation({
     mutationFn: (fileId: string) => invoke<string>("export_upload", { fileId }),
-    onSuccess: (p) => setMsg(`رمزگشایی و ذخیره شد: ${p}`),
-    onError: (e) => setMsg(String(e)),
+    onSuccess: (p) => {
+      setSavedPath(p);
+      setMsg(`رمزگشایی و ذخیره شد: ${p}`);
+    },
+    onError: (e) => {
+      setSavedPath(null);
+      setMsg(String(e));
+    },
   });
   const exportAllFiles = useMutation({
     mutationFn: () => invoke<[number, string]>("export_student_uploads_zip", { studentId: id }),
-    onSuccess: ([n, p]) => setMsg(`${n} فایل این دانشجو در زیپ ذخیره شد: ${p}`),
-    onError: (e) => setMsg(String(e)),
+    onSuccess: ([n, p]) => {
+      setSavedPath(p);
+      setMsg(`${n} فایل این دانشجو در زیپ ذخیره شد: ${p}`);
+    },
+    onError: (e) => {
+      setSavedPath(null);
+      setMsg(String(e));
+    },
   });
   const exportReport = useMutation({
     mutationFn: () => invoke<string>("export_student_report_zip", { studentId: id }),
-    onSuccess: (p) => setMsg(`گزارش این دانشجو ذخیره شد: ${p}`),
-    onError: (e) => setMsg(String(e)),
+    onSuccess: (p) => {
+      setSavedPath(p);
+      setMsg(`گزارش این دانشجو ذخیره شد: ${p}`);
+    },
+    onError: (e) => {
+      setSavedPath(null);
+      setMsg(String(e));
+    },
   });
   const exportStudentAll = useMutation({
     mutationFn: () => invoke<string>("export_student_all_zip", { studentId: id }),
-    onSuccess: (p) => setMsg(`گزارش و فایل‌های این دانشجو ذخیره شد: ${p}`),
-    onError: (e) => setMsg(String(e)),
+    onSuccess: (p) => {
+      setSavedPath(p);
+      setMsg(`گزارش و فایل‌های این دانشجو ذخیره شد: ${p}`);
+    },
+    onError: (e) => {
+      setSavedPath(null);
+      setMsg(String(e));
+    },
   });
   const allUploads = useStore((st) => st.snap?.uploaded_files);
   const studentFiles = useMemo(() => (allUploads ?? []).filter((u) => u.student_id === id), [allUploads, id]);
@@ -210,8 +241,18 @@ export function StudentPage({ id, onBack }: { id: string; onBack: () => void }) 
 
       {!d && <p className="text-muted-foreground">در حال بارگذاری…</p>}
       {msg && (
-        <div className="rounded-md border border-ok/40 bg-ok/10 p-2.5 text-xs select-all break-all" dir="auto">
-          {msg}
+        <div className="space-y-2 rounded-md border border-ok/40 bg-ok/10 p-2.5 text-xs">
+          <div className="select-all break-all" dir="auto">{msg}</div>
+          {savedPath && (
+            <div className="flex flex-wrap gap-1.5">
+              <Button size="sm" variant="outline" onClick={() => invoke("open_file", { path: savedPath }).catch(() => {})}>
+                <ExternalLink className="size-3.5" /> باز کردن فایل
+              </Button>
+              <Button size="sm" variant="outline" onClick={() => invoke("open_folder", { path: savedPath }).catch(() => {})}>
+                <FolderOpen className="size-3.5" /> باز کردن پوشه
+              </Button>
+            </div>
+          )}
         </div>
       )}
 

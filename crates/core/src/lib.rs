@@ -1,6 +1,7 @@
 pub mod crypto;
 pub mod protocol;
 mod secret;
+pub mod shell_open;
 pub mod wire;
 
 pub fn now_ms() -> i64 {

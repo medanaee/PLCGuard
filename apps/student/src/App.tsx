@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { QueryClient, QueryClientProvider, useMutation, useQuery } from "@tanstack/react-query";
 import { Badge, Button, Card, CardContent, CardHeader, CardTitle, ConfirmDialog, Input, Label, Markdown, cn } from "@plcguard/ui";
-import { ArrowRight, Bell, Download, Lock, ShieldAlert, ShieldCheck, Trash2, Upload, Wifi, WifiOff, XCircle } from "lucide-react";
+import { ArrowRight, Bell, Download, ExternalLink, FolderOpen, Lock, ShieldAlert, ShieldCheck, Trash2, Upload, Wifi, WifiOff, XCircle } from "lucide-react";
 import { useStore, type UiState } from "./store";
 
 const qc = new QueryClient();
@@ -427,9 +427,19 @@ function OfflineCard({ s }: { s: UiState }) {
   if (s.offline_log_path) {
     return (
       <Card className="border-ok">
-        <CardContent className="space-y-1 py-3 text-xs">
+        <CardContent className="space-y-1.5 py-3 text-xs">
           <div className="font-semibold text-ok">پایان آزمون آفلاین — لاگ رمزگذاری و ذخیره شد</div>
           <div className="num text-muted-foreground" dir="ltr">{s.offline_log_path}</div>
+          {s.offline_log_path && (
+            <div className="flex flex-wrap gap-1.5 pt-1">
+              <Button size="sm" variant="outline" onClick={() => invoke("open_file", { path: s.offline_log_path }).catch(() => {})}>
+                <ExternalLink className="size-3.5" /> باز کردن فایل
+              </Button>
+              <Button size="sm" variant="outline" onClick={() => invoke("open_folder", { path: s.offline_log_path }).catch(() => {})}>
+                <FolderOpen className="size-3.5" /> باز کردن پوشه
+              </Button>
+            </div>
+          )}
           <p>همین که به شبکه وصل شوید (اپ را باز نگه دارید)، لاگ خودکار برای TA ارسال می‌شود.</p>
         </CardContent>
       </Card>
@@ -527,6 +537,9 @@ async function stageStudentFile(file: File): Promise<string> {
 function FilesCards({ s }: { s: UiState }) {
   const [dlBusy, setDlBusy] = useState<string | null>(null);
   const [dlAllMsg, setDlAllMsg] = useState<string | null>(null);
+  const [dlAllFolder, setDlAllFolder] = useState<string | null>(null);
+  const [downloadedById, setDownloadedById] = useState<Record<string, string>>({});
+  const [lastDlPath, setLastDlPath] = useState<string | null>(null);
   const [ulBusy, setUlBusy] = useState(false);
   const [ulErr, setUlErr] = useState<string | null>(null);
   const [dlErr, setDlErr] = useState<string | null>(null);
@@ -544,8 +557,11 @@ function FilesCards({ s }: { s: UiState }) {
     setDlBusy(fileId);
     setDlErr(null);
     setDlAllMsg(null);
+    setDlAllFolder(null);
     try {
-      await invoke<string>("download_file", { fileId });
+      const savedPath = await invoke<string>("download_file", { fileId });
+      setDownloadedById((prev) => ({ ...prev, [fileId]: savedPath }));
+      setLastDlPath(savedPath);
     } catch (e) {
       setDlErr(String(e));
     }
@@ -557,14 +573,18 @@ function FilesCards({ s }: { s: UiState }) {
     setDlBusy("__all__");
     setDlErr(null);
     setDlAllMsg(null);
+    setDlAllFolder(null);
     let ok = 0;
     let lastPath = "";
     try {
       for (const f of s.shared_files) {
         lastPath = await invoke<string>("download_file", { fileId: f.id });
+        setDownloadedById((prev) => ({ ...prev, [f.id]: lastPath }));
         ok += 1;
       }
       const folder = lastPath.replace(/[\\/][^\\/]+$/, "");
+      setLastDlPath(lastPath);
+      setDlAllFolder(folder || lastPath);
       setDlAllMsg(`همه‌ی ${ok} فایل با موفقیت ذخیره شد در: ${folder}`);
     } catch (e) {
       setDlErr(`پس از ${ok} فایل خطا رخ داد: ${String(e)}`);
@@ -622,21 +642,60 @@ function FilesCards({ s }: { s: UiState }) {
           </CardHeader>
           <CardContent className="space-y-2 text-xs">
             <div className="divide-y rounded border">
-              {s.shared_files.map((f) => (
-                <div key={f.id} className="flex items-center gap-2 px-2.5 py-1.5">
-                  <span className="min-w-0 flex-1 truncate font-medium" dir="ltr" title={f.name}>{f.name}</span>
-                  <span className="num text-muted-foreground">{fmtSize(f.size)}</span>
-                  <Button size="sm" variant="outline" disabled={dlBusy !== null} onClick={() => onDownload(f.id)}>
-                    <Download className="size-3.5" /> {dlBusy === f.id ? "…" : "دانلود"}
-                  </Button>
-                </div>
-              ))}
+              {s.shared_files.map((f) => {
+                const saved = downloadedById[f.id];
+                return (
+                  <div key={f.id} className="flex flex-wrap items-center gap-2 px-2.5 py-1.5">
+                    <span className="min-w-0 flex-1 truncate font-medium" dir="ltr" title={f.name}>{f.name}</span>
+                    <span className="num text-muted-foreground">{fmtSize(f.size)}</span>
+                    {saved && (
+                      <>
+                        <Button size="sm" variant="outline" onClick={() => invoke("open_file", { path: saved }).catch(() => {})}>
+                          <ExternalLink className="size-3.5" /> باز کردن فایل
+                        </Button>
+                        <Button size="sm" variant="outline" onClick={() => invoke("open_folder", { path: saved }).catch(() => {})}>
+                          <FolderOpen className="size-3.5" /> پوشه
+                        </Button>
+                      </>
+                    )}
+                    <Button size="sm" variant="outline" disabled={dlBusy !== null} onClick={() => onDownload(f.id)}>
+                      <Download className="size-3.5" /> {dlBusy === f.id ? "…" : "دانلود"}
+                    </Button>
+                  </div>
+                );
+              })}
             </div>
-            {dlAllMsg && <p className="num rounded bg-ok/10 p-2 text-ok">{dlAllMsg}</p>}
+            {dlAllMsg && (
+              <div className="num space-y-1.5 rounded bg-ok/10 p-2 text-ok">
+                <div>{dlAllMsg}</div>
+                {dlAllFolder && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {lastDlPath && s.shared_files.length === 1 && (
+                      <Button size="sm" variant="outline" onClick={() => invoke("open_file", { path: lastDlPath }).catch(() => {})}>
+                        <ExternalLink className="size-3.5" /> باز کردن فایل
+                      </Button>
+                    )}
+                    <Button size="sm" variant="outline" onClick={() => invoke("open_folder", { path: dlAllFolder }).catch(() => {})}>
+                      <FolderOpen className="size-3.5" /> باز کردن پوشه
+                    </Button>
+                  </div>
+                )}
+              </div>
+            )}
             {s.dl_status && (
-              <p className={cn("num rounded p-2", s.dl_status.phase === "error" ? "bg-danger/10 text-danger" : s.dl_status.phase === "done" ? "bg-ok/10 text-ok" : "bg-muted text-muted-foreground")}>
-                {s.dl_status.name}: {s.dl_status.detail}
-              </p>
+              <div className={cn("num space-y-1.5 rounded p-2", s.dl_status.phase === "error" ? "bg-danger/10 text-danger" : s.dl_status.phase === "done" ? "bg-ok/10 text-ok" : "bg-muted text-muted-foreground")}>
+                <div>{s.dl_status.name}: {s.dl_status.detail}</div>
+                {s.dl_status.phase === "done" && lastDlPath && (
+                  <div className="flex flex-wrap gap-1.5">
+                    <Button size="sm" variant="outline" onClick={() => invoke("open_file", { path: lastDlPath }).catch(() => {})}>
+                      <ExternalLink className="size-3.5" /> باز کردن فایل
+                    </Button>
+                    <Button size="sm" variant="outline" onClick={() => invoke("open_folder", { path: lastDlPath }).catch(() => {})}>
+                      <FolderOpen className="size-3.5" /> باز کردن پوشه
+                    </Button>
+                  </div>
+                )}
+              </div>
             )}
             {dlErr && <p className="text-danger">{dlErr}</p>}
           </CardContent>

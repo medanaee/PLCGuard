@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useMutation } from "@tanstack/react-query";
-import { Download, Users } from "lucide-react";
+import { Download, ExternalLink, FolderOpen, Users } from "lucide-react";
 import { Button, Card, CardContent, CardHeader, CardTitle, ConfirmDialog, Input, Label, Textarea } from "@plcguard/ui";
 import { useStore, type Snapshot } from "./store";
 import type { SavedRoster } from "./Defaults";
@@ -216,9 +216,19 @@ export function Settings({ s }: { s: Snapshot }) {
             <div className={`rounded-md border p-2.5 text-xs space-y-1 ${exportStatus.isError ? "border-danger/40 bg-danger/10 text-danger" : "border-ok/40 bg-ok/10 text-ok"}`}>
               <div className="font-medium">{exportStatus.label}</div>
               {exportStatus.path && (
-                <div className="num select-all break-all rounded bg-background/70 px-2 py-1 text-foreground" dir="ltr">
-                  {exportStatus.path}
-                </div>
+                <>
+                  <div className="num select-all break-all rounded bg-background/70 px-2 py-1 text-foreground" dir="ltr">
+                    {exportStatus.path}
+                  </div>
+                  <div className="flex flex-wrap gap-1.5 pt-1">
+                    <Button size="sm" variant="outline" onClick={() => invoke("open_file", { path: exportStatus.path }).catch(() => {})}>
+                      <ExternalLink className="size-3.5" /> باز کردن فایل
+                    </Button>
+                    <Button size="sm" variant="outline" onClick={() => invoke("open_folder", { path: exportStatus.path }).catch(() => {})}>
+                      <FolderOpen className="size-3.5" /> باز کردن پوشه
+                    </Button>
+                  </div>
+                </>
               )}
             </div>
           )}
