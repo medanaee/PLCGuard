@@ -616,18 +616,22 @@ async fn join_handler(inn: Arc<Inner>, mut s: TcpStream, ta_id: String, name: St
     Ok(())
 }
 
-/// Auto-discovers the central TA's `ip:port` for `room` using both UDP broadcast beacons
-/// (`DISCOVERY_UDP_PORT`) and mDNS (`MDNS_SERVICE`), cancellable via `cancel`.
-async fn discover_central_addr(room: &str, cancel: &mut oneshot::Receiver<()>) -> Result<String, E> {
+/// Auto-discovers and connects to the central TA for `room` using both UDP broadcast beacons
+/// (`DISCOVERY_UDP_PORT`) and mDNS (`MDNS_SERVICE`), trying EVERY discovered non-loopback IPv4
+/// candidate (so Docker/libvirt IPs on Linux never prevent connecting to the real Wi-Fi/LAN IP).
+async fn discover_and_connect_central(
+    room: &str,
+    cancel: &mut oneshot::Receiver<()>,
+) -> Result<(TcpStream, String), E> {
     let want_rc = normalise_room_code(room).to_lowercase();
     if want_rc.is_empty() {
         return bail("کد اتاق نامعتبر است");
     }
 
-    let (found_tx, mut found_rx) = mpsc::channel::<String>(8);
+    let (cand_tx, mut cand_rx) = mpsc::channel::<String>(32);
 
-    // 1. UDP beacon listener (works even when mDNS multicast is blocked on university Wi-Fi)
-    let udp_tx = found_tx.clone();
+    // 1. UDP beacon listener — `from.ip()` is always the real routable LAN IP that reached us!
+    let udp_tx = cand_tx.clone();
     let udp_rc = want_rc.clone();
     let udp_task = tokio::spawn(async move {
         let Ok(sock) = tokio::net::UdpSocket::bind(("0.0.0.0", DISCOVERY_UDP_PORT)).await else { return };
@@ -641,14 +645,13 @@ async fn discover_central_addr(room: &str, cancel: &mut oneshot::Receiver<()>) -
                 let ta_id = parts[3];
                 if rc == udp_rc && ta_id == "central" {
                     let _ = udp_tx.send(format!("{}:{}", from.ip(), port)).await;
-                    break;
                 }
             }
         }
     });
 
-    // 2. mDNS listener
-    let mdns_tx = found_tx.clone();
+    // 2. mDNS listener — sends ALL non-loopback/non-link-local IPv4 addresses (not just `.next()`!)
+    let mdns_tx = cand_tx.clone();
     let mdns_rc = want_rc.clone();
     let mdns_daemon = mdns_sd::ServiceDaemon::new().ok();
     if let Some(ref d) = mdns_daemon {
@@ -659,9 +662,11 @@ async fn discover_central_addr(room: &str, cancel: &mut oneshot::Receiver<()>) -
                         let same = info.get_property_val_str("rc").map(|s| s.to_lowercase()) == Some(mdns_rc.clone());
                         let id = info.get_property_val_str("id").unwrap_or("");
                         if same && id == "central" {
-                            if let Some(ip) = info.get_addresses_v4().into_iter().next() {
+                            for ip in info.get_addresses_v4() {
+                                if ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() {
+                                    continue;
+                                }
                                 let _ = mdns_tx.blocking_send(format!("{}:{}", ip, info.get_port()));
-                                break;
                             }
                         }
                     }
@@ -670,12 +675,38 @@ async fn discover_central_addr(room: &str, cancel: &mut oneshot::Receiver<()>) -
         }
     }
 
-    let res = tokio::select! {
-        _ = &mut *cancel => bail("درخواست عضویت لغو شد"),
-        got = timeout(Duration::from_secs(12), found_rx.recv()) => match got {
-            Ok(Some(addr)) => Ok(addr),
-            _ => bail("TA مرکزی در شبکه محلی پیدا نشد؛ در صورت متفاوت بودن شبکه، آدرس IP را دستی وارد کنید"),
-        },
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(14);
+    let mut tried = std::collections::HashSet::<String>::new();
+    let mut last_err: Option<String> = None;
+
+    let res: Result<(TcpStream, String), E> = loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break match last_err {
+                Some(e) => bail(&format!("اتصال به TA مرکزی ناموفق بود ({e})؛ آدرس IP را دستی بررسی کنید")),
+                None => bail("TA مرکزی در شبکه محلی پیدا نشد؛ در صورت متفاوت بودن شبکه، آدرس IP را دستی وارد کنید"),
+            };
+        }
+        let rem = deadline - now;
+        let next_cand = tokio::select! {
+            _ = &mut *cancel => break bail("درخواست عضویت لغو شد"),
+            c = timeout(rem, cand_rx.recv()) => match c {
+                Ok(Some(addr)) => addr,
+                _ => break bail("TA مرکزی در شبکه محلی پیدا نشد؛ در صورت متفاوت بودن شبکه، آدرس IP را دستی وارد کنید"),
+            },
+        };
+        if !tried.insert(next_cand.clone()) {
+            continue;
+        }
+        let conn = tokio::select! {
+            _ = &mut *cancel => break bail("درخواست عضویت لغو شد"),
+            c = timeout(Duration::from_secs(3), TcpStream::connect(&next_cand)) => c,
+        };
+        match conn {
+            Ok(Ok(stream)) => break Ok((stream, next_cand)),
+            Ok(Err(e)) => last_err = Some(e.to_string()),
+            Err(_) => last_err = Some(format!("timeout connecting to {next_cand}")),
+        }
     };
 
     udp_task.abort();
@@ -688,15 +719,15 @@ async fn discover_central_addr(room: &str, cancel: &mut oneshot::Receiver<()>) -
 pub async fn join(inn: &Arc<Inner>, room: &str, addr: &str, name: &str, mut cancel: oneshot::Receiver<()>) -> Result<(Exam, String), String> {
     let _ = inn;
     let r: Result<(Exam, String), E> = async {
-        let resolved_addr = if addr.trim().is_empty() {
-            discover_central_addr(room, &mut cancel).await?
+        let (mut s, resolved_addr) = if addr.trim().is_empty() {
+            discover_and_connect_central(room, &mut cancel).await?
         } else {
-            addr.trim().to_string()
-        };
-
-        let mut s = tokio::select! {
-            _ = &mut cancel => return bail("درخواست عضویت لغو شد"),
-            c = timeout(Duration::from_secs(5), TcpStream::connect(&resolved_addr)) => c??,
+            let target = addr.trim().to_string();
+            let stream = tokio::select! {
+                _ = &mut cancel => return bail("درخواست عضویت لغو شد"),
+                c = timeout(Duration::from_secs(5), TcpStream::connect(&target)) => c??,
+            };
+            (stream, target)
         };
         let id = Identity::generate();
         let ta_id = format!("ta-{}", &Nonce16::random().to_hex()[..6]);

@@ -114,14 +114,16 @@ fn open_windows_firewall(port: u16) -> FirewallResult {
     // Remove our previous named rules so we recreate them cleanly without duplicates
     for name in [
         "PLCGuard-TA-App-In",
+        "PLCGuard-TA-App-Out",
         "PLCGuard-TA-TCP-In",
+        "PLCGuard-TA-TCP-Out",
         "PLCGuard-TA-UDP-Discovery-In",
         "PLCGuard-TA-UDP-mDNS-In",
     ] {
         let _ = run_netsh(&["advfirewall", "firewall", "delete", "rule", &format!("name={name}")]);
     }
 
-    // 2. Primary: Add inbound Allow rules via `netsh advfirewall` across ALL profiles (Domain, Private, Public)
+    // 2. Primary: Add inbound & outbound Allow rules via `netsh advfirewall` across ALL profiles (Domain, Private, Public)
     let port_s = port.to_string();
     let disc_s = DISCOVERY_UDP_PORT.to_string();
     let mut ok_netsh = true;
@@ -138,6 +140,18 @@ fn open_windows_firewall(port: u16) -> FirewallResult {
             "profile=any",
             "enable=yes",
         ]);
+        let _ = run_netsh(&[
+            "advfirewall",
+            "firewall",
+            "add",
+            "rule",
+            "name=PLCGuard-TA-App-Out",
+            "dir=out",
+            "action=allow",
+            &format!("program={exe}"),
+            "profile=any",
+            "enable=yes",
+        ]);
     }
     ok_netsh &= run_netsh(&[
         "advfirewall",
@@ -149,6 +163,19 @@ fn open_windows_firewall(port: u16) -> FirewallResult {
         "action=allow",
         "protocol=TCP",
         &format!("localport={port_s}"),
+        "profile=any",
+        "enable=yes",
+    ]);
+    let _ = run_netsh(&[
+        "advfirewall",
+        "firewall",
+        "add",
+        "rule",
+        "name=PLCGuard-TA-TCP-Out",
+        "dir=out",
+        "action=allow",
+        "protocol=TCP",
+        &format!("remoteport={port_s}"),
         "profile=any",
         "enable=yes",
     ]);
