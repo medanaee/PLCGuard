@@ -1,5 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(all(unix, not(target_os = "macos")))]
+mod linux_wm;
+
 use plcguard_student_engine::{StudentConfig, StudentEngine, UiState};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -139,18 +142,38 @@ struct OverlayPayload {
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn linux_force_overlay_top_fullscreen(w: &tauri::WebviewWindow) {
-    let _ = w.set_fullscreen(true);
+fn linux_monitor_rect(app: &AppHandle) -> Option<linux_wm::OverlayRect> {
+    let m = app.primary_monitor().ok()??;
+    let p = m.position();
+    let s = m.size();
+    Some(linux_wm::OverlayRect {
+        x: p.x,
+        y: p.y,
+        width: s.width as i32,
+        height: s.height as i32,
+    })
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn linux_force_overlay_top(app: &AppHandle, w: &tauri::WebviewWindow) {
+    let click_through = !OVERLAY_CLICKABLE.load(Ordering::SeqCst);
+    // CRITICAL: Never call `w.set_fullscreen(true)` on Linux!
+    // Compositors (Mutter, KWin, Xfwm4, Muffin) unredirect `_NET_WM_STATE_FULLSCREEN` windows
+    // and drop their alpha channel, turning transparent overlays completely opaque black.
+    let _ = w.set_fullscreen(false);
+    let _ = w.set_background_color(Some(tauri::window::Color(0, 0, 0, 0)));
     let _ = w.set_always_on_top(true);
     let _ = w.set_visible_on_all_workspaces(true);
     let _ = w.set_skip_taskbar(true);
-    let _ = w.set_ignore_cursor_events(true);
-    // Best-effort X11 EWMH reinforcement via wmctrl (silently ignored on Wayland or if wmctrl is absent).
-    std::thread::spawn(|| {
-        let _ = std::process::Command::new("wmctrl")
-            .args(["-r", "PLCGuardOverlay", "-b", "add,above,sticky,fullscreen,skip_taskbar,skip_pager"])
-            .status();
-    });
+    let _ = w.set_ignore_cursor_events(click_through);
+    if let Ok(Some(m)) = app.primary_monitor() {
+        let sf = m.scale_factor();
+        let p = m.position().to_logical::<f64>(sf);
+        let s = m.size().to_logical::<f64>(sf);
+        let _ = w.set_position(tauri::Position::Logical(tauri::LogicalPosition::new(p.x, p.y)));
+        let _ = w.set_size(tauri::Size::Logical(tauri::LogicalSize::new(s.width, s.height)));
+    }
+    linux_wm::pin_overlay_async(linux_monitor_rect(app), click_through);
 }
 
 /// Show / update / hide the full-screen, click-through overlay (red/blue border, Dynamic Island status pill, and TA toast).
@@ -174,6 +197,8 @@ fn sync_overlay(app: &AppHandle, payload: Option<OverlayPayload>) {
     let a = app.clone();
     let _ = app.run_on_main_thread(move || {
         if !on {
+            #[cfg(all(unix, not(target_os = "macos")))]
+            linux_wm::unpin_overlay_async();
             if let Some(w) = a.get_webview_window("overlay") {
                 let _ = w.close();
             }
@@ -183,10 +208,7 @@ fn sync_overlay(app: &AppHandle, payload: Option<OverlayPayload>) {
             let _ = w.set_always_on_top(true);
             let _ = w.set_ignore_cursor_events(!OVERLAY_CLICKABLE.load(Ordering::SeqCst));
             #[cfg(all(unix, not(target_os = "macos")))]
-            {
-                let _ = w.set_visible_on_all_workspaces(true);
-                let _ = w.set_fullscreen(true);
-            }
+            linux_force_overlay_top(&a, &w);
             if let Some(code) = js {
                 let _ = w.eval(&code);
             }
@@ -198,6 +220,7 @@ fn sync_overlay(app: &AppHandle, payload: Option<OverlayPayload>) {
         let mut b = WebviewWindowBuilder::new(&a, "overlay", WebviewUrl::App("overlay.html".into()))
             .title("PLCGuardOverlay")
             .transparent(true)
+            .background_color(tauri::window::Color(0, 0, 0, 0))
             .decorations(false)
             .always_on_top(true)
             .skip_taskbar(true)
@@ -212,25 +235,37 @@ fn sync_overlay(app: &AppHandle, payload: Option<OverlayPayload>) {
             b = b.position(p.x, p.y).inner_size(s.width, s.height);
         }
         if let Ok(w) = b.build() {
+            let _ = w.set_background_color(Some(tauri::window::Color(0, 0, 0, 0)));
             let _ = w.set_ignore_cursor_events(true);
             let _ = w.set_always_on_top(true);
             let _ = w.set_visible_on_all_workspaces(true);
             #[cfg(all(unix, not(target_os = "macos")))]
-            linux_force_overlay_top_fullscreen(&w);
+            linux_force_overlay_top(&a, &w);
 
             let w2 = w.clone();
             let a2 = a.clone();
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_millis(300)).await;
                 let w3 = w2.clone();
+                #[cfg(all(unix, not(target_os = "macos")))]
+                let a3 = a2.clone();
                 let _ = a2.run_on_main_thread(move || {
-                    let _ = w3.set_ignore_cursor_events(true);
+                    let _ = w3.set_ignore_cursor_events(!OVERLAY_CLICKABLE.load(Ordering::SeqCst));
                     let _ = w3.set_always_on_top(true);
                     #[cfg(all(unix, not(target_os = "macos")))]
-                    linux_force_overlay_top_fullscreen(&w3);
+                    linux_force_overlay_top(&a3, &w3);
                 });
                 if let Some(code) = js {
                     let _ = w2.eval(&code);
+                }
+                #[cfg(all(unix, not(target_os = "macos")))]
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+                    let w4 = w2.clone();
+                    let a4 = a2.clone();
+                    let _ = a2.run_on_main_thread(move || {
+                        linux_force_overlay_top(&a4, &w4);
+                    });
                 }
             });
         }
@@ -288,6 +323,10 @@ async fn start_session(app: AppHandle, st: State<'_, App>, room_code: String, st
         // A VPN switching on pulls the main window to the front until it is closed again.
         let vpn_on = !s.vpn.is_empty() || !s.ai.is_empty() || !s.vm.is_empty();
         if VPN_ON.swap(vpn_on, Ordering::SeqCst) != vpn_on {
+            #[cfg(all(unix, not(target_os = "macos")))]
+            if vpn_on {
+                linux_wm::focus_main_window_async();
+            }
             let a2 = a.clone();
             let _ = a.run_on_main_thread(move || {
                 if let Some(w) = a2.get_webview_window("main") {
@@ -327,6 +366,8 @@ fn get_state(st: State<'_, App>) -> Option<UiState> {
 #[tauri::command]
 fn overlay_set_clickable(app: AppHandle, clickable: bool) {
     OVERLAY_CLICKABLE.store(clickable, Ordering::SeqCst);
+    #[cfg(all(unix, not(target_os = "macos")))]
+    linux_wm::set_overlay_click_through_async(!clickable);
     let a = app.clone();
     let _ = app.run_on_main_thread(move || {
         if let Some(w) = a.get_webview_window("overlay") {
@@ -337,6 +378,8 @@ fn overlay_set_clickable(app: AppHandle, clickable: bool) {
 
 #[tauri::command]
 fn focus_main_window(app: AppHandle) {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    linux_wm::focus_main_window_async();
     let a = app.clone();
     let _ = app.run_on_main_thread(move || {
         if let Some(w) = a.get_webview_window("main") {
@@ -346,6 +389,18 @@ fn focus_main_window(app: AppHandle) {
             let _ = w.emit("focus-notifications", ());
         }
     });
+}
+
+#[tauri::command]
+fn linux_wm_status() -> serde_json::Value {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        linux_wm::bridge_status()
+    }
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    {
+        serde_json::json!({ "desktop_env": "non-linux", "native_bridge_ready": false })
+    }
 }
 
 #[tauri::command]
@@ -599,17 +654,13 @@ async fn relaunch_elevated(app: AppHandle, st: State<'_, App>, password: Option<
             e.stop().await;
         }
         let _ = Command::new("xhost").arg("+SI:localuser:root").status();
-        let var = |k: &str| format!("{k}={}", std::env::var(k).unwrap_or_default());
+        let mut env_args = linux_wm::preserved_session_env_for_sudo();
+        env_args.push("GDK_BACKEND=x11".to_string());
+        env_args.push("WEBKIT_DISABLE_DMABUF_RENDERER=1".to_string());
+        env_args.push("__NV_DISABLE_EXPLICIT_SYNC=1".to_string());
         let mut child = Command::new("sudo")
             .args(["-S", "-b", "env"])
-            .args([
-                var("DISPLAY"),
-                var("XAUTHORITY"),
-                var("WAYLAND_DISPLAY"),
-                var("XDG_RUNTIME_DIR"),
-                "GDK_BACKEND=x11".to_string(),
-                "WEBKIT_DISABLE_DMABUF_RENDERER=1".to_string(),
-            ])
+            .args(&env_args)
             .arg(&exe)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -649,6 +700,17 @@ async fn relaunch_elevated(app: AppHandle, st: State<'_, App>, password: Option<
     }
 }
 fn main() {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        // Prevent WebKitGTK 4.1 DMA-BUF & NVIDIA Wayland explicit-sync black-background bugs
+        // on transparent overlay windows (even when launched directly via `sudo` or normal user).
+        if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
+            std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+        }
+        if std::env::var_os("__NV_DISABLE_EXPLICIT_SYNC").is_none() {
+            std::env::set_var("__NV_DISABLE_EXPLICIT_SYNC", "1");
+        }
+    }
     // helper modes of the same executable (never open a window)
     let args: Vec<String> = std::env::args().collect();
     if let Some(i) = args.iter().position(|a| a == "--fw-watchdog") {
@@ -663,6 +725,8 @@ fn main() {
     tauri::Builder::default()
         .manage(App::default())
         .setup(|app| {
+            #[cfg(all(unix, not(target_os = "macos")))]
+            linux_wm::init_on_startup();
             let h = app.handle().clone();
             sync_overlay(
                 &h,
@@ -682,7 +746,7 @@ fn main() {
             );
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![start_session, leave_session, overlay_set_clickable, focus_main_window, get_state, relaunch_elevated, vpn_status, close_unauthorized, enable_firewall, run_selftest, request_offline, start_offline, finish_offline, stage_file_chunk, download_file, upload_file, delete_upload, refresh_my_uploads])
+        .invoke_handler(tauri::generate_handler![start_session, leave_session, overlay_set_clickable, focus_main_window, linux_wm_status, get_state, relaunch_elevated, vpn_status, close_unauthorized, enable_firewall, run_selftest, request_offline, start_offline, finish_offline, stage_file_chunk, download_file, upload_file, delete_upload, refresh_my_uploads])
         .on_window_event(|window, event| {
             if window.label() != "main" {
                 return;

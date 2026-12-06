@@ -17,6 +17,8 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       should_build: ${{ steps.pick.outputs.should_build }}
+      is_full_build: ${{ steps.pick.outputs.is_full_build }}
+      release_slug: ${{ steps.pick.outputs.release_slug }}
       matrix: ${{ steps.pick.outputs.matrix }}
     steps:
       - id: pick
@@ -36,8 +38,11 @@ jobs:
             if (msg.includes("[build macos]")) {
               targets.push({ os: "macos-15", platform: "macos-arm64", target: "aarch64-apple-darwin" });
             }
+            const slug = targets.map(t => t.platform).join("+");
             const fs = require("fs");
             fs.appendFileSync(process.env.GITHUB_OUTPUT, `should_build=${targets.length > 0}\n`);
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `is_full_build=${all}\n`);
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `release_slug=${slug}\n`);
             fs.appendFileSync(process.env.GITHUB_OUTPUT, `matrix=${JSON.stringify({ include: targets })}\n`);
           '
 
@@ -108,28 +113,54 @@ jobs:
           mkdir -p flat
           find release-assets -type f \( -name '*.msi' -o -name '*.exe' -o -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' -o -name '*.dmg' \) -exec cp -v {} flat/ \;
           ls -lh flat/
-      - name: Update single latest release
+      - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IS_FULL_BUILD: ${{ needs.plan.outputs.is_full_build }}
+          RELEASE_SLUG: ${{ needs.plan.outputs.release_slug }}
         run: |
-          TAG="latest"
-          # Remove any older non-latest releases so only a single release exists
-          for old in $(gh release list --repo "${{ github.repository }}" --limit 50 --json tagName -q '.[].tagName'); do
-            if [ "$old" != "$TAG" ]; then
-              gh release delete "$old" --yes --cleanup-tag --repo "${{ github.repository }}" || true
+          SHORT_SHA="${GITHUB_SHA::7}"
+          if [ "$IS_FULL_BUILD" = "true" ]; then
+            TAG="latest"
+            # Full build: remove all older releases (including temporary partial-platform releases)
+            for old in $(gh release list --repo "${{ github.repository }}" --limit 50 --json tagName -q '.[].tagName'); do
+              if [ "$old" != "$TAG" ]; then
+                gh release delete "$old" --yes --cleanup-tag --repo "${{ github.repository }}" || true
+              fi
+            done
+            if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+              gh release upload "$TAG" flat/* --clobber --repo "${{ github.repository }}"
+              gh release edit "$TAG" \
+                --repo "${{ github.repository }}" \
+                --target "$GITHUB_SHA" \
+                --title "PLCGuard (latest)" \
+                --notes "Latest full build installers (updated at commit \`${SHORT_SHA}\`)." \
+                --latest
+            else
+              gh release create "$TAG" flat/* \
+                --repo "${{ github.repository }}" \
+                --target "$GITHUB_SHA" \
+                --title "PLCGuard (latest)" \
+                --notes "Latest full build installers (updated at commit \`${SHORT_SHA}\`)." \
+                --latest
             fi
-          done
-          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release upload "$TAG" flat/* --clobber --repo "${{ github.repository }}"
-            gh release edit "$TAG" \
-              --repo "${{ github.repository }}" \
-              --target "$GITHUB_SHA" \
-              --title "PLCGuard (latest)" \
-              --notes "Latest installers (updated at commit \`${GITHUB_SHA::7}\`)."
           else
-            gh release create "$TAG" flat/* \
-              --repo "${{ github.repository }}" \
-              --target "$GITHUB_SHA" \
-              --title "PLCGuard (latest)" \
-              --notes "Latest installers (updated at commit \`${GITHUB_SHA::7}\`)."
+            # Partial / single-platform build: keep all previous releases intact and publish a new release
+            TAG="${RELEASE_SLUG}-${SHORT_SHA}"
+            if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+              gh release upload "$TAG" flat/* --clobber --repo "${{ github.repository }}"
+              gh release edit "$TAG" \
+                --repo "${{ github.repository }}" \
+                --target "$GITHUB_SHA" \
+                --title "PLCGuard (${RELEASE_SLUG} @ ${SHORT_SHA})" \
+                --notes "Platform-specific build (${RELEASE_SLUG}) at commit \`${SHORT_SHA}\`." \
+                --latest=false
+            else
+              gh release create "$TAG" flat/* \
+                --repo "${{ github.repository }}" \
+                --target "$GITHUB_SHA" \
+                --title "PLCGuard (${RELEASE_SLUG} @ ${SHORT_SHA})" \
+                --notes "Platform-specific build (${RELEASE_SLUG}) at commit \`${SHORT_SHA}\`." \
+                --latest=false
+            fi
           fi
