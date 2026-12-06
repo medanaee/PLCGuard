@@ -7,7 +7,7 @@ mod store;
 use plcguard_core::crypto::{room_code, Identity, PubKey, Sig, Signed};
 use plcguard_core::now_ms;
 use plcguard_core::protocol::*;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
@@ -153,6 +153,26 @@ pub struct PendingRow {
     pub name: String,
 }
 
+#[derive(Clone, Serialize, Deserialize, Debug)]
+pub struct ExemptionItem {
+    pub student_id: String,
+    pub student_name: String,
+    pub category: String,
+    pub item: String,
+    pub ts_ms: i64,
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug)]
+pub struct FalsePositiveRow {
+    pub id: String,
+    pub student_id: String,
+    pub student_name: String,
+    pub category: String,
+    pub item: String,
+    pub note: String,
+    pub ts_ms: i64,
+}
+
 #[derive(Clone, Serialize, Default)]
 pub struct Snapshot {
     pub configured: bool,
@@ -178,6 +198,8 @@ pub struct Snapshot {
     pub alerts: Vec<Alert>,
     pub peers: Vec<PeerRow>,
     pub pending: Vec<PendingRow>,
+    pub fp_reports: Vec<FalsePositiveRow>,
+    pub exemptions: Vec<ExemptionItem>,
     pub files_visible: bool,
     pub uploads_open: bool,
     pub max_upload_mb: u32,
@@ -226,6 +248,8 @@ pub(crate) struct Inner {
     pub peers: Mutex<HashMap<String, PeerRow>>,
     pub dialing: Mutex<HashSet<String>>,
     pub pending: Mutex<HashMap<String, PendingJoin>>,
+    pub fp_reports: Mutex<HashMap<String, FalsePositiveRow>>,
+    pub exemptions: Mutex<HashMap<String, (ExemptionItem, Authored)>>,
     pub join_cancel: Mutex<Option<oneshot::Sender<()>>>,
     pub auth_tx: broadcast::Sender<Authored>,
     pub live_tx: broadcast::Sender<EventRecord>,
@@ -359,6 +383,61 @@ impl Inner {
             }
             "offline_grant" => {
                 rt.offline_granted = r.data.get("allow").and_then(|v| v.as_bool()).unwrap_or(false);
+            }
+            "fp_report" => {
+                let category = r.data.get("category").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let item = r.data.get("item").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let note = r.data.get("note").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                drop(s);
+                if !category.is_empty() && !item.is_empty() {
+                    let key = format!("{}|{category}|{item}", r.student_id);
+                    let already_exempt = self.exemptions.lock().unwrap_or_else(|x| x.into_inner()).contains_key(&key);
+                    if !already_exempt {
+                        let sname = self
+                            .roster
+                            .lock()
+                            .unwrap_or_else(|x| x.into_inner())
+                            .1
+                            .iter()
+                            .find(|e| e.id == r.student_id)
+                            .map(|e| e.name.clone())
+                            .unwrap_or_default();
+                        self.fp_reports.lock().unwrap_or_else(|x| x.into_inner()).insert(
+                            key.clone(),
+                            FalsePositiveRow {
+                                id: key,
+                                student_id: r.student_id.clone(),
+                                student_name: sname,
+                                category: category.clone(),
+                                item: item.clone(),
+                                note,
+                                ts_ms: r.ts_ms,
+                            },
+                        );
+                        if alerts {
+                            self.alert(&r.student_id, "fp_report", format!("گزارش اشتباه برنامه ({category}): {item}"), "warn");
+                        }
+                    }
+                }
+            }
+            "fp_dismiss" => {
+                let category = r.data.get("category").and_then(|v| v.as_str()).unwrap_or("");
+                let item = r.data.get("item").and_then(|v| v.as_str()).unwrap_or("");
+                drop(s);
+                let key = format!("{}|{category}|{item}", r.student_id);
+                self.fp_reports.lock().unwrap_or_else(|x| x.into_inner()).remove(&key);
+            }
+            "exemption" => {
+                let category = r.data.get("category").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let item = r.data.get("item").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let allow = r.data.get("allow").and_then(|v| v.as_bool()).unwrap_or(false);
+                drop(s);
+                let key = format!("{}|{category}|{item}", r.student_id);
+                if allow {
+                    self.fp_reports.lock().unwrap_or_else(|x| x.into_inner()).remove(&key);
+                } else {
+                    self.exemptions.lock().unwrap_or_else(|x| x.into_inner()).remove(&key);
+                }
             }
             "offline_log" => {
                 rt.offline_log = true;
@@ -666,6 +745,42 @@ impl Inner {
                 self.synced_event(&student_id, "offline_grant", serde_json::json!({ "allow": allow }));
                 true
             }
+            TaPayload::Exemption { cmd_id, student_id, category, item, allow, ts_ms } => {
+                if self.seen_cmds.lock().unwrap_or_else(|e| e.into_inner()).insert(cmd_id) {
+                    let key = format!("{student_id}|{category}|{item}");
+                    if allow {
+                        let sname = self
+                            .roster
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .1
+                            .iter()
+                            .find(|r| r.id == student_id)
+                            .map(|r| r.name.clone())
+                            .unwrap_or_default();
+                        self.exemptions.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                            key.clone(),
+                            (
+                                ExemptionItem {
+                                    student_id: student_id.clone(),
+                                    student_name: sname,
+                                    category: category.clone(),
+                                    item: item.clone(),
+                                    ts_ms,
+                                },
+                                a.clone(),
+                            ),
+                        );
+                        self.fp_reports.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+                    } else {
+                        self.exemptions.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+                    }
+                    self.synced_event(&student_id, "exemption", serde_json::json!({ "category": category, "item": item, "allow": allow }));
+                    true
+                } else {
+                    false
+                }
+            }
             TaPayload::Signal { cmd_id, student_id, notify, blue_border, sound, .. } => {
                 if self.seen_cmds.lock().unwrap_or_else(|e| e.into_inner()).insert(cmd_id) {
                     let is_all = student_id.is_empty() || student_id == "*";
@@ -852,6 +967,16 @@ impl Inner {
             alerts: self.alerts.lock().unwrap_or_else(|e| e.into_inner()).iter().rev().take(200).cloned().collect(),
             peers: self.peers.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect(),
             pending: self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(id, p)| PendingRow { ta_id: id.clone(), name: p.name.clone() }).collect(),
+            fp_reports: {
+                let mut v: Vec<FalsePositiveRow> = self.fp_reports.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
+                v.sort_by_key(|r| r.ts_ms);
+                v
+            },
+            exemptions: {
+                let mut v: Vec<ExemptionItem> = self.exemptions.lock().unwrap_or_else(|e| e.into_inner()).values().map(|(item, _)| item.clone()).collect();
+                v.sort_by_key(|r| r.ts_ms);
+                v
+            },
             files_visible: repo.files_visible,
             uploads_open: repo.uploads_open,
             max_upload_mb: repo.max_upload_mb,
@@ -939,6 +1064,8 @@ impl TaEngine {
             peers: Mutex::new(HashMap::new()),
             dialing: Mutex::new(HashSet::new()),
             pending: Mutex::new(HashMap::new()),
+            fp_reports: Mutex::new(HashMap::new()),
+            exemptions: Mutex::new(HashMap::new()),
             join_cancel: Mutex::new(None),
             auth_tx,
             live_tx,
@@ -1244,6 +1371,8 @@ impl TaEngine {
         i.peers.lock().unwrap_or_else(|e| e.into_inner()).clear();
         i.dialing.lock().unwrap_or_else(|e| e.into_inner()).clear();
         i.pending.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        i.fp_reports.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        i.exemptions.lock().unwrap_or_else(|e| e.into_inner()).clear();
         i.seen_cmds.lock().unwrap_or_else(|e| e.into_inner()).clear();
         if let Some(d) = i.mdns.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = d.shutdown();

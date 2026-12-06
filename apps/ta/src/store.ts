@@ -10,6 +10,8 @@ export interface StudentRow {
 export interface Alert { id: number; ts_ms: number; student_id: string; kind: string; text: string; level: "danger" | "warn" | "info"; domain: string }
 export interface SharedFileMeta { id: string; name: string; size: number; sha256: string }
 export interface UploadedFileMeta { id: string; student_id: string; name: string; size: number; ts_ms: number; sha256: string }
+export interface FalsePositiveRow { id: string; student_id: string; student_name: string; category: string; item: string; note: string; ts_ms: number }
+export interface ExemptionItem { student_id: string; student_name: string; category: string; item: string; ts_ms: number }
 export interface Snapshot {
   configured: boolean; is_central: boolean; ta_id: string; ta_name: string; room_code: string; exam_name: string;
   phase: "pending" | "running" | "paused" | "ended" | ""; start_ms: number | null; end_ms: number | null; listen_port: number; local_addrs: string[];
@@ -17,6 +19,7 @@ export interface Snapshot {
   required_ssid: string | null; required_bssid: string | null;
   roster_count: number; students: StudentRow[]; alerts: Alert[];
   peers: { ta_id: string; name: string; addr: string }[]; pending: { ta_id: string; name: string }[];
+  fp_reports: FalsePositiveRow[]; exemptions: ExemptionItem[];
   files_visible: boolean; uploads_open: boolean; max_upload_mb: number;
   shared_files: SharedFileMeta[]; uploaded_files: UploadedFileMeta[];
   dl_queued: number; ul_queued: number;

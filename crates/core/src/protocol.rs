@@ -277,6 +277,15 @@ pub enum TaPayload {
     },
     /// Per-student answer to Hello.
     Verdict { student_id: String, session: String, accepted: bool, reason: String },
+    /// Any TA: grants or revokes a narrow per-student, per-item exemption for THIS exam only.
+    Exemption {
+        cmd_id: String,
+        student_id: String,
+        category: String,
+        item: String,
+        allow: bool,
+        ts_ms: i64,
+    },
 }
 impl TaPayload {
     pub fn root_only(&self) -> bool {
@@ -377,6 +386,13 @@ pub enum StudentMsg {
     SelfTest { passed: bool, detail: String },
     /// The network of this machine changed (Wi-Fi off, other Wi-Fi, other network …); sent with the real time of the change.
     NetChange { detail: String },
+    /// Student reports a suspected false-positive finding to the TA (works both before and during exam).
+    FalsePositiveReport {
+        category: String,
+        item: String,
+        #[serde(default)]
+        note: String,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

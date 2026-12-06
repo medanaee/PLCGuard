@@ -251,6 +251,18 @@ fn grant_offline(st: State<'_, App>, student: String, allow: bool) -> Result<(),
     st.eng.grant_offline(&student, allow)
 }
 
+/// Any TA: grants or revokes a narrow per-student, per-item exemption for THIS exam only.
+#[tauri::command]
+fn set_exemption(st: State<'_, App>, student: String, category: String, item: String, allow: bool) -> Result<(), String> {
+    st.eng.set_exemption(&student, &category, &item, allow)
+}
+
+/// Any TA: dismisses a student's false-positive report without granting an exemption.
+#[tauri::command]
+fn dismiss_fp_report(st: State<'_, App>, student: String, category: String, item: String) -> Result<(), String> {
+    st.eng.dismiss_fp_report(&student, &category, &item)
+}
+
 /// Decrypts the student's offline log and saves it as CSV in the user's export folder.
 #[tauri::command]
 fn save_offline_log(app: AppHandle, st: State<'_, App>, student: String) -> Result<String, String> {
@@ -598,7 +610,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             admin_status, fix_firewall, relaunch_elevated, open_file, open_folder,
-            get_snapshot, default_allowlist, save_default_allowlist, default_params, save_default_params, saved_rosters, save_roster_preset, delete_roster_preset, student_detail, signal_student, grant_offline, save_offline_log, create_exam, join_exam, cancel_join, decide_join, update_spec, refresh_required_bssid, set_roster, append_roster, start_exam, pause_exam, resume_exam, end_exam, clear_overlay, add_peer, reset_exam, save_export,
+            get_snapshot, default_allowlist, save_default_allowlist, default_params, save_default_params, saved_rosters, save_roster_preset, delete_roster_preset, student_detail, signal_student, grant_offline, set_exemption, dismiss_fp_report, save_offline_log, create_exam, join_exam, cancel_join, decide_join, update_spec, refresh_required_bssid, set_roster, append_roster, start_exam, pause_exam, resume_exam, end_exam, clear_overlay, add_peer, reset_exam, save_export,
             stage_file_chunk, add_shared_file, remove_shared_file, set_files_visible, set_uploads_open, set_max_upload_mb, export_upload, export_all_uploads, export_student_uploads_zip, export_student_report_zip, export_student_all_zip, export_all_data_zip, export_reports_zip
         ])
         .run(tauri::generate_context!())

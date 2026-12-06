@@ -314,6 +314,7 @@ async fn start_session(app: AppHandle, st: State<'_, App>, room_code: String, st
             || !s.vpn.is_empty()
             || !s.ai.is_empty()
             || !s.vm.is_empty()
+            || !s.devices.is_empty()
             || (s.phase == "running" && s.accepted && s.firewall != "on" && !s.offline_active);
         let phase_out = if s.finished { "ended".to_string() } else { s.phase.clone() };
         sync_overlay(
@@ -332,8 +333,8 @@ async fn start_session(app: AppHandle, st: State<'_, App>, room_code: String, st
                 notify_image: s.last_notify_image.clone(),
             }),
         );
-        // A VPN switching on pulls the main window to the front until it is closed again.
-        let vpn_on = !s.vpn.is_empty() || !s.ai.is_empty() || !s.vm.is_empty();
+        // A VPN / unauthorized device switching on pulls the main window to the front until it is closed again.
+        let vpn_on = !s.vpn.is_empty() || !s.ai.is_empty() || !s.vm.is_empty() || !s.devices.is_empty();
         if VPN_ON.swap(vpn_on, Ordering::SeqCst) != vpn_on {
             #[cfg(all(unix, not(target_os = "macos")))]
             if vpn_on {
@@ -469,21 +470,23 @@ struct Findings {
     vpn: Vec<String>,
     ai: Vec<String>,
     vm: Vec<String>,
+    devices: Vec<String>,
     vm_guest: Option<String>,
     is_admin: bool,
     os: String,
 }
 
-/// VPN/proxy, AI-app, virtual-machine, guest-VM and privilege status right now (first screen, before a session exists).
+/// VPN/proxy, AI-app, virtual-machine, Bluetooth/USB/phone, guest-VM and privilege status right now (first screen, before a session exists).
 #[tauri::command]
 async fn vpn_status() -> Findings {
     tauri::async_runtime::spawn_blocking(|| {
         use plcguard_core::protocol::{default_ai_procs, default_vm_procs, default_vpn};
-        use plcguard_student_engine::{fw, vm_guest, vpn};
+        use plcguard_student_engine::{devices, fw, vm_guest, vpn};
         Findings {
             vpn: vpn::detect(&default_vpn()),
             ai: vpn::detect_ai(&default_ai_procs()),
             vm: vpn::detect_vm(&default_vm_procs()),
+            devices: devices::detect_devices(),
             vm_guest: vm_guest::detect(),
             is_admin: fw::is_admin(),
             os: std::env::consts::OS.into(),
@@ -494,13 +497,14 @@ async fn vpn_status() -> Findings {
         vpn: vec![],
         ai: vec![],
         vm: vec![],
+        devices: vec![],
         vm_guest: None,
         is_admin: false,
         os: std::env::consts::OS.into(),
     })
 }
 
-/// Automatically closes unauthorized apps ("vpn" | "ai" | "vm" | "all").
+/// Automatically closes unauthorized apps/devices ("vpn" | "ai" | "vm" | "device" | "all").
 #[tauri::command]
 async fn close_unauthorized(st: State<'_, App>, kind: String) -> Result<plcguard_student_engine::vpn::CloseResult, String> {
     let eng = st.engine.lock().unwrap().clone();
@@ -509,17 +513,22 @@ async fn close_unauthorized(st: State<'_, App>, kind: String) -> Result<plcguard
     }
     let res = tauri::async_runtime::spawn_blocking(move || {
         use plcguard_core::protocol::{default_ai_procs, default_vm_procs, default_vpn};
-        use plcguard_student_engine::vpn;
+        use plcguard_student_engine::{devices, vpn};
         match kind.as_str() {
             "vpn" => vpn::close_vpn(&default_vpn()),
             "ai" => vpn::close_procs(&default_ai_procs()),
             "vm" => vpn::close_procs(&default_vm_procs()),
+            "device" => {
+                let killed = devices::enforce_lockdown(&std::collections::HashSet::new());
+                vpn::CloseResult { killed, failed: vec![], proxy_disabled: false }
+            }
             _ => {
                 let mut r = vpn::close_vpn(&default_vpn());
                 for extra in [vpn::close_procs(&default_ai_procs()), vpn::close_procs(&default_vm_procs())] {
                     r.killed.extend(extra.killed);
                     r.failed.extend(extra.failed);
                 }
+                r.killed.extend(devices::enforce_lockdown(&std::collections::HashSet::new()));
                 r
             }
         }
@@ -527,6 +536,12 @@ async fn close_unauthorized(st: State<'_, App>, kind: String) -> Result<plcguard
     .await
     .map_err(|e| e.to_string())?;
     Ok(res)
+}
+
+#[tauri::command]
+fn report_false_positive(st: State<'_, App>, category: String, item: String, note: Option<String>) -> Result<(), String> {
+    engine(&st)?.report_false_positive(&category, &item, note.as_deref().unwrap_or(""));
+    Ok(())
 }
 
 fn engine(st: &State<'_, App>) -> Result<Arc<StudentEngine>, String> {
@@ -849,7 +864,7 @@ fn main() {
             );
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![start_session, leave_session, overlay_set_clickable, focus_main_window, admin_status, open_file, open_folder, linux_wm_status, get_state, relaunch_elevated, vpn_status, close_unauthorized, enable_firewall, run_selftest, request_offline, start_offline, finish_offline, stage_file_chunk, download_file, upload_file, delete_upload, refresh_my_uploads])
+        .invoke_handler(tauri::generate_handler![start_session, leave_session, overlay_set_clickable, focus_main_window, admin_status, open_file, open_folder, linux_wm_status, get_state, relaunch_elevated, vpn_status, close_unauthorized, report_false_positive, enable_firewall, run_selftest, request_offline, start_offline, finish_offline, stage_file_chunk, download_file, upload_file, delete_upload, refresh_my_uploads])
         .on_window_event(|window, event| {
             if window.label() != "main" {
                 return;

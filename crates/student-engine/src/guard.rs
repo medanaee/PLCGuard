@@ -348,7 +348,8 @@ pub async fn vm_loop(sh: Arc<Shared>) {
             .as_ref()
             .map(|s| s.vm_procs.iter().map(|p| p.to_lowercase()).collect())
             .unwrap_or_else(default_vm_procs);
-        let found = tokio::task::spawn_blocking(move || vpn::detect_vm(&list)).await.unwrap_or_default();
+        let raw = tokio::task::spawn_blocking(move || vpn::detect_vm(&list)).await.unwrap_or_default();
+        let found = crate::devices::filter_exempt(raw, &sh.exempt_set("vm"));
         let now: HashSet<String> = found.iter().cloned().collect();
         if now != prev {
             let f = found.clone();

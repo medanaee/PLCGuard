@@ -1,4 +1,5 @@
 mod guard;
+pub mod devices;
 pub mod files;
 pub mod fw;
 pub mod hwid;
@@ -94,6 +95,12 @@ pub struct UiState {
     pub vpn: Vec<String>,
     /// AI assistants / coding agents currently running (empty = none).
     pub ai: Vec<String>,
+    /// Unauthorized local transfer devices/channels (Bluetooth ON, USB storage, phone cable MTP/ADB).
+    pub devices: Vec<String>,
+    /// Narrow per-item exemptions granted by a TA for THIS exam: `(category, exact_item)`.
+    pub exemptions: Vec<(String, String)>,
+    /// False-positive items already reported by the student and awaiting TA review.
+    pub reported_items: Vec<(String, String)>,
     /// File repository state (shared files only exposed when `files_visible` is true).
     pub files_visible: bool,
     pub uploads_open: bool,
@@ -135,6 +142,8 @@ struct Shared {
     tas: Mutex<HashMap<String, TaLink>>,
     ta_ips: Mutex<HashSet<IpAddr>>,
     seen_cmds: Mutex<HashSet<String>>,
+    /// Per-exam narrow exemptions granted by a TA: `(category, exact_item)`.
+    exemptions: Mutex<HashSet<(String, String)>>,
     overlay_since: Mutex<Option<Instant>>,
     offline_since: Mutex<Option<Instant>>,
     ever_accepted: AtomicBool,
@@ -192,6 +201,16 @@ impl Shared {
         self.update_ui(|u| u.overlay = reason);
     }
 
+    pub(crate) fn exempt_set(&self, category: &str) -> HashSet<String> {
+        self.exemptions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(c, _)| c == category)
+            .map(|(_, item)| item.clone())
+            .collect()
+    }
+
     fn handle_auth(&self, a: Authored) {
         let (Some(root), Some(exam)) = (*self.root.lock().unwrap_or_else(|e| e.into_inner()), self.exam_id.lock().unwrap_or_else(|e| e.into_inner()).clone()) else { return };
         let Ok((_author, p)) = a.open(&root, Some(&exam)) else { return };
@@ -228,6 +247,7 @@ impl Shared {
                         self.fw_before_pause.store(true, Ordering::SeqCst);
                     }
                     *self.fw.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    devices::release_lockdown();
                     self.update_ui(|u| {
                         u.firewall = "off".into();
                         u.selftest = String::new();
@@ -242,11 +262,12 @@ impl Shared {
                     self.spec_notify.notify_one();
                 }
                 if phase == Phase::Ended {
-                    // the exam is over: free the network again
+                    // the exam is over: free the network and any temporarily blocked devices again
                     self.fw_wanted.store(false, Ordering::SeqCst);
                     self.fw_before_pause.store(false, Ordering::SeqCst);
                     self.fw_auto_reenable.store(false, Ordering::SeqCst);
                     *self.fw.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    devices::release_lockdown();
                     self.update_ui(|u| u.firewall = "off".into());
                 }
                 if phase == Phase::Ended && !self.final_sent.swap(true, Ordering::SeqCst) {
@@ -340,6 +361,37 @@ impl Shared {
                     });
                 }
             }
+            TaPayload::Exemption { cmd_id, student_id, category, item, allow, ts_ms } => {
+                if student_id == self.cfg.student_id
+                    && (now_ms() - ts_ms).abs() < 24 * 3600 * 1000
+                    && self.seen_cmds.lock().unwrap_or_else(|e| e.into_inner()).insert(cmd_id)
+                {
+                    let list: Vec<(String, String)> = {
+                        let mut ex = self.exemptions.lock().unwrap_or_else(|e| e.into_inner());
+                        if allow {
+                            ex.insert((category.clone(), item.clone()));
+                        } else {
+                            ex.remove(&(category.clone(), item.clone()));
+                        }
+                        let mut v: Vec<_> = ex.iter().cloned().collect();
+                        v.sort();
+                        v
+                    };
+                    self.update_ui(|u| {
+                        u.exemptions = list;
+                        if allow {
+                            match category.as_str() {
+                                "vpn" => u.vpn.retain(|x| x != &item),
+                                "ai" => u.ai.retain(|x| x != &item),
+                                "vm" => u.vm.retain(|x| x != &item),
+                                "device" => u.devices.retain(|x| x != &item),
+                                _ => {}
+                            }
+                            u.reported_items.retain(|(c, i)| !(c == &category && i == &item));
+                        }
+                    });
+                }
+            }
             TaPayload::Roster { .. } => {}
         }
     }
@@ -354,6 +406,7 @@ impl Drop for StudentEngine {
     fn drop(&mut self) {
         self.sh.stopping.store(true, Ordering::SeqCst);
         self.sh.stop_notify.notify_waiters();
+        devices::release_lockdown();
         for h in self.tasks.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
             h.abort();
         }
@@ -391,6 +444,7 @@ impl StudentEngine {
             tas: Mutex::new(HashMap::new()),
             ta_ips: Mutex::new(HashSet::new()),
             seen_cmds: Mutex::new(HashSet::new()),
+            exemptions: Mutex::new(HashSet::new()),
             overlay_since: Mutex::new(None),
             offline_since: Mutex::new(None),
             ever_accepted: AtomicBool::new(false),
@@ -429,6 +483,7 @@ impl StudentEngine {
         t.push(tokio::spawn(guard::resend_pending_logs(sh.clone())));
         t.push(tokio::spawn(vpn_loop(sh.clone())));
         t.push(tokio::spawn(ai_loop(sh.clone())));
+        t.push(tokio::spawn(device_loop(sh.clone())));
         }
         drop(t);
         Ok(eng)
@@ -451,7 +506,8 @@ impl StudentEngine {
             )
         };
         let k = kind.to_string();
-        let (res, new_vpn, new_ai, new_vm) = tokio::task::spawn_blocking(move || {
+        let sh2 = sh.clone();
+        let (res, new_vpn, new_ai, new_vm, new_dev) = tokio::task::spawn_blocking(move || {
             let mut merged = vpn::CloseResult::default();
             let mut merge = |r: vpn::CloseResult| {
                 for x in r.killed {
@@ -475,11 +531,21 @@ impl StudentEngine {
             if k == "vm" || k == "all" {
                 merge(vpn::close_procs(&vm_list));
             }
+            if k == "device" || k == "all" {
+                let ex_dev = sh2.exempt_set("device");
+                let closed = devices::enforce_lockdown(&ex_dev);
+                for x in closed {
+                    if !merged.killed.contains(&x) {
+                        merged.killed.push(x);
+                    }
+                }
+            }
             std::thread::sleep(Duration::from_millis(300));
-            let nv = (k == "vpn" || k == "all").then(|| vpn::detect(&vpn_list));
-            let na = (k == "ai" || k == "all").then(|| vpn::detect_ai(&ai_list));
-            let nvm = (k == "vm" || k == "all").then(|| vpn::detect_vm(&vm_list));
-            (merged, nv, na, nvm)
+            let nv = (k == "vpn" || k == "all").then(|| devices::filter_exempt(vpn::detect(&vpn_list), &sh2.exempt_set("vpn")));
+            let na = (k == "ai" || k == "all").then(|| devices::filter_exempt(vpn::detect_ai(&ai_list), &sh2.exempt_set("ai")));
+            let nvm = (k == "vm" || k == "all").then(|| devices::filter_exempt(vpn::detect_vm(&vm_list), &sh2.exempt_set("vm")));
+            let ndev = (k == "device" || k == "all").then(|| devices::filter_exempt(devices::detect_devices(), &sh2.exempt_set("device")));
+            (merged, nv, na, nvm, ndev)
         })
         .await
         .unwrap_or_default();
@@ -494,8 +560,33 @@ impl StudentEngine {
             if let Some(m) = new_vm {
                 u.vm = m;
             }
+            if let Some(d) = new_dev {
+                u.devices = d;
+            }
         });
         res
+    }
+
+    /// Student reports a suspected false-positive detection to the TA (both before and during exam).
+    pub fn report_false_positive(&self, category: &str, item: &str, note: &str) {
+        let cat = category.trim().to_string();
+        let it = item.trim().to_string();
+        if cat.is_empty() || it.is_empty() {
+            return;
+        }
+        self.sh.send(
+            StudentMsg::FalsePositiveReport {
+                category: cat.clone(),
+                item: it.clone(),
+                note: note.trim().to_string(),
+            },
+            true,
+        );
+        self.sh.update_ui(|u| {
+            if !u.reported_items.iter().any(|(c, i)| c == &cat && i == &it) {
+                u.reported_items.push((cat, it));
+            }
+        });
     }
 
     /// Self-test hook: behaves exactly as if the monitor had flagged a connection.
@@ -877,7 +968,8 @@ async fn vpn_loop(sh: Arc<Shared>) {
         }
         let list: Vec<String> =
             sh.spec.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|s| s.vpn_procs.iter().map(|p| p.to_lowercase()).collect()).unwrap_or_else(|| default_vpn());
-        let found = tokio::task::spawn_blocking(move || vpn::detect(&list)).await.unwrap_or_default();
+        let raw = tokio::task::spawn_blocking(move || vpn::detect(&list)).await.unwrap_or_default();
+        let found = devices::filter_exempt(raw, &sh.exempt_set("vpn"));
         let now: HashSet<String> = found.iter().cloned().collect();
         if now != prev {
             let f = found.clone();
@@ -929,7 +1021,8 @@ async fn ai_loop(sh: Arc<Shared>) {
             .as_ref()
             .map(|s| s.ai_procs.iter().map(|p| p.to_lowercase()).collect())
             .unwrap_or_else(default_ai_procs);
-        let found = tokio::task::spawn_blocking(move || vpn::detect_ai(&list)).await.unwrap_or_default();
+        let raw = tokio::task::spawn_blocking(move || vpn::detect_ai(&list)).await.unwrap_or_default();
+        let found = devices::filter_exempt(raw, &sh.exempt_set("ai"));
         let now: HashSet<String> = found.iter().cloned().collect();
         if now != prev {
             let f = found.clone();
@@ -943,6 +1036,50 @@ async fn ai_loop(sh: Arc<Shared>) {
                 if newly || reported.get(detail).map_or(true, |t| t.elapsed() > Duration::from_secs(60)) {
                     reported.insert(detail.clone(), Instant::now());
                     raise(&sh, "ai", "-", 0, 0, detail.clone(), String::new());
+                }
+            }
+        }
+        prev = now;
+    }
+}
+
+/// Monitors Bluetooth (must be OFF), USB flash drives, phone USB cables (MTP/PTP/ADB),
+/// and local transfer apps. While the exam is Running, actively blocks/disables them and raises violations.
+async fn device_loop(sh: Arc<Shared>) {
+    let mut reported: HashMap<String, Instant> = HashMap::new();
+    let mut prev: HashSet<String> = HashSet::new();
+    loop {
+        sleep(Duration::from_secs(4)).await;
+        if !sh.ever_accepted.load(Ordering::SeqCst) || sh.final_sent.load(Ordering::SeqCst) {
+            continue;
+        }
+        let ex_dev = sh.exempt_set("device");
+        let running = *sh.phase.lock().unwrap_or_else(|e| e.into_inner()) == Phase::Running;
+        let ex_for_block = ex_dev.clone();
+        let raw = tokio::task::spawn_blocking(move || {
+            let detected = devices::detect_devices();
+            if running && !detected.is_empty() {
+                // Actively block Bluetooth / USB storage / phone MTP / transfer apps during exam
+                let _ = devices::enforce_lockdown(&ex_for_block);
+            }
+            detected
+        })
+        .await
+        .unwrap_or_default();
+        let found = devices::filter_exempt(raw, &ex_dev);
+        let now: HashSet<String> = found.iter().cloned().collect();
+        if now != prev {
+            let f = found.clone();
+            sh.update_ui(|u| u.devices = f);
+        }
+        if now.is_empty() {
+            reported.clear();
+        } else if running {
+            for detail in &found {
+                let newly = !prev.contains(detail);
+                if newly || reported.get(detail).map_or(true, |t| t.elapsed() > Duration::from_secs(60)) {
+                    reported.insert(detail.clone(), Instant::now());
+                    raise(&sh, "device", "-", 0, 0, detail.clone(), String::new());
                 }
             }
         }

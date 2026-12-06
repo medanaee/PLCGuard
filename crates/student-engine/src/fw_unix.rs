@@ -60,6 +60,18 @@ fn nft_script(r: &Rules) -> String {
              ip6 daddr @dns6 meta l4proto {{ tcp, udp }} th dport 53 accept\n\
              reject with icmpx type admin-prohibited\n\
            }}\n\
+           chain plc_input {{\n\
+             type filter hook input priority -200; policy accept;\n\
+             iifname \"lo\" accept\n\
+             ct state established,related accept\n\
+             ip saddr @allow4 accept\n\
+             ip6 saddr @allow6 accept\n\
+             udp sport {{ 67, 68, 547 }} accept\n\
+             udp dport {{ 47821, 5353 }} accept\n\
+             ip saddr @dns4 meta l4proto {{ tcp, udp }} th sport 53 accept\n\
+             ip6 saddr @dns6 meta l4proto {{ tcp, udp }} th sport 53 accept\n\
+             drop\n\
+           }}\n\
            chain plc_forward {{ type filter hook forward priority -200; policy drop; }}\n\
          }}\n",
         elems(a4),

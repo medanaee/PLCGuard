@@ -35,11 +35,11 @@ enum Cond {
     Proto(u8),
 }
 
-fn layers_v4() -> [GUID; 2] {
-    [FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_OUTBOUND_TRANSPORT_V4]
+fn layers_v4() -> [GUID; 3] {
+    [FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_OUTBOUND_TRANSPORT_V4, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4]
 }
-fn layers_v6() -> [GUID; 2] {
-    [FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_LAYER_OUTBOUND_TRANSPORT_V6]
+fn layers_v6() -> [GUID; 3] {
+    [FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_LAYER_OUTBOUND_TRANSPORT_V6, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6]
 }
 
 unsafe fn add_filter(h: HANDLE, layer: GUID, permit: bool, conds: &[Cond]) -> Result<u64, String> {

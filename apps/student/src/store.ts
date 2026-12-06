@@ -31,6 +31,9 @@ export interface UiState {
   selftest_detail: string | null;
   vpn: string[];
   ai: string[];
+  devices: string[];
+  exemptions: [string, string][];
+  reported_items: [string, string][];
   files_visible: boolean;
   uploads_open: boolean;
   max_upload_mb: number;

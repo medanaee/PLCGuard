@@ -448,6 +448,36 @@ export function Dashboard() {
           </div>
         </div>
       )}
+      {(s.fp_reports?.length ?? 0) > 0 && (
+        <div className="border-b-2 border-primary/60 bg-primary/10 px-3 py-2">
+          <div className="space-y-1.5 text-xs">
+            <div className="font-bold text-primary">گزارش اشتباه برنامه از دانشجو ({s.fp_reports.length}):</div>
+            {s.fp_reports.map((fp) => (
+              <div key={fp.id} className="flex flex-wrap items-center gap-2 rounded-md border border-primary/30 bg-card px-2.5 py-1.5">
+                <span className="font-semibold">{fp.student_name || fp.student_id}</span>
+                <span className="num text-[11px] text-muted-foreground">({fp.student_id})</span>
+                <Badge tone="warn">{fp.category}</Badge>
+                <span className="min-w-0 flex-1 truncate text-foreground" title={fp.item}>{fp.item}</span>
+                <Button
+                  size="sm"
+                  className="h-6 px-2.5 text-xs"
+                  onClick={() => invoke("set_exemption", { student: fp.student_id, category: fp.category, item: fp.item, allow: true })}
+                >
+                  پذیرش (معافیت همین مورد)
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-6 px-2.5 text-xs"
+                  onClick={() => invoke("dismiss_fp_report", { student: fp.student_id, category: fp.category, item: fp.item })}
+                >
+                  رد
+                </Button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
       {!open && (
         <nav className="flex gap-1 border-b bg-card px-3">
           {tabs.map(([k, label]) => (

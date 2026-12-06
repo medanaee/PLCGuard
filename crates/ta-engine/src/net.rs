@@ -345,7 +345,15 @@ async fn student_conn(inn: Arc<Inner>, s: TcpStream, cn: Nonce16, peer: SocketAd
     let spec_a = inn.spec.lock().unwrap_or_else(|e| e.into_inner()).clone().map(|(_, a)| a);
     let state_a = inn.state.lock().unwrap_or_else(|e| e.into_inner()).auth.clone();
     let repo_a = inn.repo.lock().unwrap_or_else(|e| e.into_inner()).auth.clone();
-    for a in spec_a.into_iter().chain(state_a).chain(repo_a) {
+    let ex_a: Vec<Authored> = inn
+        .exemptions
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .filter(|(item, _)| item.student_id == sid)
+        .map(|(_, a)| a.clone())
+        .collect();
+    for a in spec_a.into_iter().chain(state_a).chain(repo_a).chain(ex_a) {
         write_frame(&mut wr, &Frame::Auth(a)).await?;
     }
 
@@ -409,6 +417,10 @@ async fn student_conn(inn: Arc<Inner>, s: TcpStream, cn: Nonce16, peer: SocketAd
                         }
                         StudentMsg::OfflineRequest { reason } => {
                             persist("offline_request", serde_json::json!({ "reason": reason }));
+                            write_frame(&mut wr, &Frame::Ack { session: env.session.clone(), upto: env.seq }).await?;
+                        }
+                        StudentMsg::FalsePositiveReport { category, item, note } => {
+                            persist("fp_report", serde_json::json!({ "category": category, "item": item, "note": note }));
                             write_frame(&mut wr, &Frame::Ack { session: env.session.clone(), upto: env.seq }).await?;
                         }
                         StudentMsg::OfflineLog { blob, entries } => {

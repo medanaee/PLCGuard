@@ -28,16 +28,23 @@ function Banner({
   body,
   kind,
   onClosed,
+  onReport,
+  reportedItems,
 }: {
   items: string[];
   title: string;
   body: string;
-  kind: "vpn" | "ai" | "vm";
+  kind: "vpn" | "ai" | "vm" | "device";
   onClosed?: () => void;
+  onReport?: (category: "vpn" | "ai" | "vm" | "device", item: string) => Promise<void> | void;
+  reportedItems?: [string, string][];
 }) {
   const [busy, setBusy] = useState(false);
+  const [reportingItem, setReportingItem] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
   if (items.length === 0) return null;
+
+  const isReported = (item: string) => (reportedItems ?? []).some(([c, it]) => c === kind && it === item);
 
   const closeAll = async () => {
     setBusy(true);
@@ -47,7 +54,7 @@ function Banner({
       if (res.failed.length > 0) {
         setNote(`بستن بعضی موارد نیاز به دسترسی مدیر یا بستن دستی دارد: ${res.failed.join("، ")}`);
       } else if (res.killed.length === 0 && !res.proxy_disabled) {
-        setNote("برخی موارد (مثل آداپتور تونل یا سرویس پس‌زمینه) باید دستی قطع شوند.");
+        setNote("برخی موارد (مثل آداپتور تونل، کابل USB یا سرویس پس‌زمینه) باید دستی قطع شوند.");
       }
       onClosed?.();
     } catch (e) {
@@ -56,20 +63,48 @@ function Banner({
     setBusy(false);
   };
 
+  const handleReport = async (item: string) => {
+    if (!onReport) return;
+    setReportingItem(item);
+    setNote(null);
+    try {
+      await onReport(kind, item);
+    } catch (e) {
+      setNote(String(e));
+    }
+    setReportingItem(null);
+  };
+
   return (
     <div className="rounded-lg border-2 border-danger bg-danger/10 p-5 text-center">
       <ShieldAlert className="mx-auto mb-2 size-12 text-danger" />
       <h2 className="text-xl font-bold text-danger">{title}</h2>
-      <p className="mt-2 text-base font-semibold">همین حالا آن را کاملاً ببندید</p>
+      <p className="mt-2 text-base font-semibold">همین حالا آن را کاملاً ببندید / قطع کنید</p>
       <p className="mt-1 text-xs text-muted-foreground">{body}</p>
-      <ul className="num mt-3 space-y-1 text-start text-xs" dir="rtl">
-        {items.map((i) => (
-          <li key={i} className="rounded bg-danger/10 px-2 py-1">{i}</li>
-        ))}
+      <ul className="num mt-3 space-y-1.5 text-start text-xs" dir="rtl">
+        {items.map((i) => {
+          const already = isReported(i);
+          return (
+            <li key={i} className="flex flex-wrap items-center justify-between gap-2 rounded bg-danger/10 px-2.5 py-1.5">
+              <span className="min-w-0 flex-1 break-all">{i}</span>
+              {onReport && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-6 px-2 text-[11px]"
+                  disabled={already || reportingItem === i}
+                  onClick={() => handleReport(i)}
+                >
+                  {already ? "گزارش شد — منتظر TA" : reportingItem === i ? "در حال ارسال…" : "گزارش اشتباه برنامه"}
+                </Button>
+              )}
+            </li>
+          );
+        })}
       </ul>
       <Button variant="danger" size="sm" className="mt-3 w-full" disabled={busy} onClick={closeAll}>
         <XCircle className="size-4" />
-        {busy ? "در حال بستن…" : "بستن خودکار برنامه‌های غیرمجاز"}
+        {busy ? "در حال بستن…" : kind === "device" ? "خاموش/مسدودسازی خودکار بلوتوث و دستگاه‌ها" : "بستن خودکار برنامه‌های غیرمجاز"}
       </Button>
       {note && <p className="mt-2 text-xs text-danger">{note}</p>}
     </div>
@@ -96,13 +131,31 @@ function VmGuestBanner({ reason }: { reason: string | null }) {
 const VPN_BODY = "اتصال را قطع کنید و برنامه‌ی VPN/پروکسی را از کار بیندازید. تا بسته نشود نمی‌توانید ادامه دهید. اگر در طول آزمون دوباره روشن شود، به TA گزارش می‌شود.";
 const AI_BODY = "برنامه‌های هوش مصنوعی و ایجنت کدنویسی (مثل Claude Code، Cursor، Antigravity، Ollama) را کاملاً ببندید. اجرای آن‌ها در طول آزمون به TA گزارش می‌شود.";
 const VM_BODY = "ماشین مجازی و شبیه‌ساز (VirtualBox، VMware، WSL، Docker، BlueStacks …) را کاملاً ببندید. اجرای آن‌ها در طول آزمون به TA گزارش می‌شود.";
+const DEVICE_BODY = "بلوتوث باید کاملاً خاموش باشد و هیچ فلش USB، کابل گوشی (MTP/ADB) یا برنامه انتقال فایل محلی متصل نباشد.";
 
-function Notices({ vpn, ai, vm, onClosed }: { vpn: string[]; ai: string[]; vm: string[]; onClosed?: () => void }) {
+function Notices({
+  vpn,
+  ai,
+  vm,
+  devices,
+  onClosed,
+  onReport,
+  reportedItems,
+}: {
+  vpn: string[];
+  ai: string[];
+  vm: string[];
+  devices?: string[];
+  onClosed?: () => void;
+  onReport?: (category: "vpn" | "ai" | "vm" | "device", item: string) => Promise<void> | void;
+  reportedItems?: [string, string][];
+}) {
   return (
     <>
-      <Banner items={vpn} title="VPN یا پروکسی روشن است" body={VPN_BODY} kind="vpn" onClosed={onClosed} />
-      <Banner items={ai} title="نرم‌افزار agentic باز است" body={AI_BODY} kind="ai" onClosed={onClosed} />
-      <Banner items={vm} title="نرم‌افزار VM باز است" body={VM_BODY} kind="vm" onClosed={onClosed} />
+      <Banner items={vpn} title="VPN یا پروکسی روشن است" body={VPN_BODY} kind="vpn" onClosed={onClosed} onReport={onReport} reportedItems={reportedItems} />
+      <Banner items={ai} title="نرم‌افزار agentic باز است" body={AI_BODY} kind="ai" onClosed={onClosed} onReport={onReport} reportedItems={reportedItems} />
+      <Banner items={vm} title="نرم‌افزار VM باز است" body={VM_BODY} kind="vm" onClosed={onClosed} onReport={onReport} reportedItems={reportedItems} />
+      <Banner items={devices ?? []} title="بلوتوث، فلش USB یا کابل گوشی فعال است" body={DEVICE_BODY} kind="device" onClosed={onClosed} onReport={onReport} reportedItems={reportedItems} />
     </>
   );
 }
@@ -260,12 +313,13 @@ function AdminNotice({ isAdmin, os }: { isAdmin: boolean; os?: string }) {
 function Setup() {
   const found = useQuery({
     queryKey: ["findings"],
-    queryFn: () => invoke<{ vpn: string[]; ai: string[]; vm: string[]; vm_guest: string | null; is_admin: boolean; os: string }>("vpn_status"),
+    queryFn: () => invoke<{ vpn: string[]; ai: string[]; vm: string[]; devices: string[]; vm_guest: string | null; is_admin: boolean; os: string }>("vpn_status"),
     refetchInterval: 4000,
   });
   const vpnItems = found.data?.vpn ?? [];
   const aiItems = found.data?.ai ?? [];
   const vmItems = found.data?.vm ?? [];
+  const deviceItems = found.data?.devices ?? [];
   const vmGuest = found.data?.vm_guest ?? null;
   const isAdmin = found.data?.is_admin ?? true;
   const os = found.data?.os;
@@ -290,15 +344,30 @@ function Setup() {
     onError: (e) => setErr(String(e)),
   });
   const sidMatch = sid.trim() === sidConfirm.trim();
-  const clean = !vmGuest && vpnItems.length === 0 && aiItems.length === 0 && vmItems.length === 0;
+  const clean = !vmGuest && vpnItems.length === 0 && aiItems.length === 0 && vmItems.length === 0 && deviceItems.length === 0;
   const valid = ID_RE.test(sid.trim()) && sidMatch && room.trim().replace(/-/g, "").length >= 8 && clean;
   const shownErr = err ?? loginError;
+
+  const reportBeforeJoin = async (category: "vpn" | "ai" | "vm" | "device", item: string) => {
+    if (!ID_RE.test(sid.trim()) || room.trim().replace(/-/g, "").length < 8) {
+      throw new Error("برای ارسال گزارش اشتباه به TA، ابتدا کد اتاق و شماره دانشجویی را در فرم پایین وارد کنید.");
+    }
+    await invoke("start_session", {
+      roomCode: room.trim(),
+      studentId: sid.trim(),
+      manual: manual.split(/[\s,]+/).filter(Boolean),
+    });
+    localStorage.setItem("room", room.trim());
+    localStorage.setItem("sid", sid.trim());
+    await invoke("report_false_positive", { category, item, note: "گزارش قبل از شروع آزمون" });
+    setStarted(true);
+  };
 
   return (
     <div className="space-y-3">
       <AdminNotice isAdmin={isAdmin} os={os} />
       <VmGuestBanner reason={vmGuest} />
-      <Notices vpn={vpnItems} ai={aiItems} vm={vmItems} onClosed={() => found.refetch()} />
+      <Notices vpn={vpnItems} ai={aiItems} vm={vmItems} devices={deviceItems} onClosed={() => found.refetch()} onReport={reportBeforeJoin} />
       <Card>
         <CardHeader>
           <CardTitle>ورود به آزمون</CardTitle>
@@ -866,7 +935,16 @@ function Status({ s }: { s: UiState }) {
 
   return (
     <div className="space-y-3">
-      <Notices vpn={s.vpn ?? []} ai={s.ai ?? []} vm={s.vm ?? []} />
+      <Notices
+        vpn={s.vpn ?? []}
+        ai={s.ai ?? []}
+        vm={s.vm ?? []}
+        devices={s.devices ?? []}
+        reportedItems={s.reported_items ?? []}
+        onReport={async (category, item) => {
+          await invoke("report_false_positive", { category, item, note: null });
+        }}
+      />
       {canGoBack && (
         <Button variant="outline" size="sm" className="w-full" disabled={leaving} onClick={goBack}>
           <ArrowRight className="size-4" /> {leaving ? "در حال بازگشت…" : "بازگشت و تغییر شماره دانشجویی / اتاق"}

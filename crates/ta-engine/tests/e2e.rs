@@ -951,3 +951,60 @@ async fn ta_failover_student_stays_online_when_central_stops() {
     })
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn false_positive_report_exemption_and_revocation_e2e() {
+    let (central, ta2, room, caddr) = two_tas("fpex").await;
+    central.set_roster("810101234,Ali\n810101235,Sara").unwrap();
+    wait_for("roster synced", || ta2.snapshot().roster_count == 2).await;
+
+    let s1 = student(&room, "810101234", &[caddr.clone()], "fpex1");
+    let s2 = student(&room, "810101235", &[caddr.clone()], "fpex2");
+    wait_for("both accepted", || s1.state().accepted && s2.state().accepted).await;
+
+    let item = "بلوتوث روشن است (hci0)";
+
+    // 1. Student 1 reports a false positive BEFORE exam start (Pending phase)
+    s1.report_false_positive("device", item, "built-in adapter");
+    wait_for("central and ta2 see pending fp report", || {
+        central.snapshot().fp_reports.iter().any(|r| r.student_id == "810101234" && r.category == "device" && r.item == item)
+            && ta2.snapshot().fp_reports.iter().any(|r| r.student_id == "810101234" && r.category == "device" && r.item == item)
+    })
+    .await;
+
+    // 2. TA2 approves the narrow exemption -> only s1 gets exempted for this exact (category, item)
+    ta2.set_exemption("810101234", "device", item, true).unwrap();
+    wait_for("s1 receives exact exemption and pending report clears", || {
+        let st1 = s1.state();
+        st1.exemptions.iter().any(|(c, i)| c == "device" && i == item)
+            && central.snapshot().fp_reports.is_empty()
+            && central.snapshot().exemptions.iter().any(|e| e.student_id == "810101234" && e.item == item)
+    })
+    .await;
+    // s2 MUST NOT receive s1's exemption!
+    assert!(s2.state().exemptions.is_empty());
+
+    // 3. Central TA revokes the exemption -> immediately removed on s1 & central
+    central.set_exemption("810101234", "device", item, false).unwrap();
+    wait_for("exemption revoked on s1 and central", || {
+        s1.state().exemptions.is_empty() && central.snapshot().exemptions.is_empty()
+    })
+    .await;
+
+    // 4. Student 2 reports & TA dismisses without granting exemption
+    s2.report_false_positive("vpn", "آداپتور تونل/VPN فعال: utun3", "");
+    wait_for("s2 fp report arrives", || {
+        central.snapshot().fp_reports.iter().any(|r| r.student_id == "810101235" && r.category == "vpn")
+    })
+    .await;
+    central.dismiss_fp_report("810101235", "vpn", "آداپتور تونل/VPN فعال: utun3").unwrap();
+    wait_for("s2 fp report dismissed", || central.snapshot().fp_reports.is_empty()).await;
+    assert!(s2.state().exemptions.is_empty());
+
+    // 5. Reset exam clears all exemptions (strictly scoped to one exam)
+    central.set_exemption("810101234", "device", item, true).unwrap();
+    wait_for("exemption active before reset", || !central.snapshot().exemptions.is_empty()).await;
+    central.reset_exam();
+    assert!(central.snapshot().exemptions.is_empty());
+    assert!(central.snapshot().fp_reports.is_empty());
+}

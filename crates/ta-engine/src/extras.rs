@@ -298,6 +298,36 @@ impl TaEngine {
         Ok(())
     }
 
+    /// Any TA: grants or revokes a narrow per-student, per-item exemption for THIS exam only.
+    /// When `allow == true`, also clears any active red overlay on that student.
+    pub fn set_exemption(&self, student: &str, category: &str, item: &str, allow: bool) -> R<()> {
+        let ex = self.inn.exam().ok_or("آزمونی تنظیم نشده")?;
+        let p = TaPayload::Exemption {
+            cmd_id: plcguard_core::crypto::Nonce12::random().to_hex(),
+            student_id: student.into(),
+            category: category.into(),
+            item: item.into(),
+            allow,
+            ts_ms: now_ms(),
+        };
+        self.publish(&ex, p);
+        if allow {
+            let _ = self.clear_overlay(Some(student.into()));
+        }
+        Ok(())
+    }
+
+    /// Any TA: dismisses a student's false-positive report without granting an exemption.
+    pub fn dismiss_fp_report(&self, student: &str, category: &str, item: &str) -> R<()> {
+        let _ = self.inn.exam().ok_or("آزمونی تنظیم نشده")?;
+        self.inn.synced_event(
+            student,
+            "fp_dismiss",
+            serde_json::json!({ "category": category, "item": item }),
+        );
+        Ok(())
+    }
+
     /// Decrypts the student's latest offline log and returns it as CSV (with the result of the chain check).
     pub fn offline_log_csv(&self, student: &str) -> R<String> {
         let ex = self.inn.exam().ok_or("آزمونی تنظیم نشده")?;

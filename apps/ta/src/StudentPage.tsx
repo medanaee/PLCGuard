@@ -194,7 +194,11 @@ export function StudentPage({ id, onBack }: { id: string; onBack: () => void }) 
     },
   });
   const allUploads = useStore((st) => st.snap?.uploaded_files);
+  const allFpReports = useStore((st) => st.snap?.fp_reports);
+  const allExemptions = useStore((st) => st.snap?.exemptions);
   const studentFiles = useMemo(() => (allUploads ?? []).filter((u) => u.student_id === id), [allUploads, id]);
+  const studentFpReports = useMemo(() => (allFpReports ?? []).filter((r) => r.student_id === id), [allFpReports, id]);
+  const studentExemptions = useMemo(() => (allExemptions ?? []).filter((e) => e.student_id === id), [allExemptions, id]);
   const fmtSize = (n: number) => (n < 1024 ? `${n} B` : n < 1024 * 1024 ? `${(n / 1024).toFixed(1)} KB` : `${(n / (1024 * 1024)).toFixed(2)} MB`);
 
   const d = q.data;
@@ -258,6 +262,40 @@ export function StudentPage({ id, onBack }: { id: string; onBack: () => void }) 
 
       {d && (
         <>
+          {(studentFpReports.length > 0 || studentExemptions.length > 0) && (
+            <Card className="border-primary/40">
+              <CardHeader>
+                <CardTitle>گزارش‌های اشتباه و معافیت‌های این دانشجو (فقط این آزمون)</CardTitle>
+              </CardHeader>
+              <CardContent className="space-y-2 text-xs">
+                {studentFpReports.map((fp) => (
+                  <div key={fp.id} className="flex flex-wrap items-center gap-2 rounded border border-warn/40 bg-warn/10 px-2.5 py-1.5">
+                    <Badge tone="warn">گزارش در انتظار: {fp.category}</Badge>
+                    <span className="min-w-0 flex-1 break-all">{fp.item}</span>
+                    <Button size="sm" onClick={() => invoke("set_exemption", { student: id, category: fp.category, item: fp.item, allow: true })}>
+                      پذیرش (معافیت)
+                    </Button>
+                    <Button size="sm" variant="outline" onClick={() => invoke("dismiss_fp_report", { student: id, category: fp.category, item: fp.item })}>
+                      رد
+                    </Button>
+                  </div>
+                ))}
+                {studentExemptions.map((ex) => (
+                  <div key={`${ex.category}|${ex.item}`} className="flex flex-wrap items-center gap-2 rounded border border-ok/40 bg-ok/10 px-2.5 py-1.5">
+                    <Badge tone="ok">معافیت فعال: {ex.category}</Badge>
+                    <span className="min-w-0 flex-1 break-all">{ex.item}</span>
+                    <Button
+                      size="sm"
+                      variant="danger"
+                      onClick={() => invoke("set_exemption", { student: id, category: ex.category, item: ex.item, allow: false })}
+                    >
+                      بازپس‌گیری معافیت
+                    </Button>
+                  </div>
+                ))}
+              </CardContent>
+            </Card>
+          )}
           <div className="grid grid-cols-2 gap-2 md:grid-cols-4">
             {[
               ["حضور", `${d.present_pct}%`, d.present_pct >= 95 ? "text-ok" : d.present_pct >= 80 ? "text-warn" : "text-danger"],
