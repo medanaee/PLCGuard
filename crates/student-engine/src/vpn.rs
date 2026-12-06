@@ -81,16 +81,154 @@ fn system_proxy() -> Option<String> {
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn system_proxy() -> Option<String> {
-    for k in ["http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
-        if std::env::var(k).map_or(false, |v| !v.trim().is_empty()) {
-            return Some(format!("متغیر پروکسی {k} تنظیم شده"));
+fn run_gsettings(args: &[&str]) -> Option<String> {
+    let run = |cmd: &mut std::process::Command| -> Option<String> {
+        let out = cmd.output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&out.stdout).trim().trim_matches('\'').to_string())
+    };
+
+    if let Ok(sudo_user) = std::env::var("SUDO_USER").or_else(|_| std::env::var("PLCGUARD_REAL_USER")) {
+        let u = sudo_user.trim();
+        if !u.is_empty() && u != "root" {
+            let uid = std::process::Command::new("id")
+                .args(["-u", u])
+                .output()
+                .ok()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .unwrap_or_default();
+            if !uid.is_empty() {
+                let mut cmd = std::process::Command::new("sudo");
+                cmd.args([
+                    "-u",
+                    u,
+                    "--",
+                    "env",
+                    &format!("XDG_RUNTIME_DIR=/run/user/{uid}"),
+                    &format!("DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus"),
+                    "gsettings",
+                ]);
+                cmd.args(args);
+                if let Some(res) = run(&mut cmd) {
+                    return Some(res);
+                }
+            }
         }
     }
-    let out = std::process::Command::new("gsettings").args(["get", "org.gnome.system.proxy", "mode"]).output().ok()?;
-    let mode = String::from_utf8_lossy(&out.stdout);
-    let mode = mode.trim().trim_matches('\'');
-    (!mode.is_empty() && mode != "none").then(|| format!("پروکسی گنوم فعال است ({mode})"))
+
+    let mut cmd = std::process::Command::new("gsettings");
+    cmd.args(args);
+    run(&mut cmd)
+}
+
+/// Validates whether a proxy URL/host:port string represents a genuinely active proxy.
+/// Filters out empty/placeholder values ("none", "direct", "off") and dead loopback
+/// proxy leftovers (e.g. `http://127.0.0.1:7890` when nothing is listening on port 7890).
+pub fn is_live_proxy_endpoint(raw: &str) -> bool {
+    let s = raw.trim().trim_matches('\'').trim_matches('"').trim();
+    if s.is_empty() {
+        return false;
+    }
+    let lower = s.to_lowercase();
+    if matches!(lower.as_str(), "none" | "direct" | "off" | "false" | "0" | "null") {
+        return false;
+    }
+
+    // Strip optional scheme (http://, https://, socks5://, socks5h://, socks4://, socks://)
+    let after_scheme = match s.split_once("://") {
+        Some((_, rest)) => rest,
+        None => s,
+    };
+    // Strip path/query
+    let authority = after_scheme.split('/').next().unwrap_or("").trim();
+    if authority.is_empty() {
+        return false;
+    }
+    // Strip optional userinfo (user:pass@)
+    let hostport = authority.rsplit_once('@').map(|(_, hp)| hp).unwrap_or(authority);
+
+    let (host, port_opt): (&str, Option<u16>) = if let Some(rest) = hostport.strip_prefix('[') {
+        // IPv6 literal: [::1]:7890
+        let Some((h, after)) = rest.split_once(']') else { return false };
+        let p = after.strip_prefix(':').and_then(|ps| ps.parse::<u16>().ok());
+        (h, p)
+    } else if let Some((h, ps)) = hostport.rsplit_once(':') {
+        let p = ps.parse::<u16>().ok();
+        (h, p)
+    } else {
+        (hostport, None)
+    };
+
+    let host_l = host.trim().to_lowercase();
+    if host_l.is_empty() {
+        return false;
+    }
+    if port_opt == Some(0) {
+        return false;
+    }
+
+    let is_loopback = host_l == "localhost"
+        || host_l == "127.0.0.1"
+        || host_l == "::1"
+        || host_l == "0.0.0.0"
+        || host_l.starts_with("127.");
+
+    if is_loopback {
+        // Only count a loopback proxy if something is actually listening on that TCP port.
+        let port = port_opt.unwrap_or(8080);
+        let addr: std::net::SocketAddr = if host_l == "::1" {
+            std::net::SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), port)
+        } else {
+            std::net::SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port)
+        };
+        return std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(150)).is_ok();
+    }
+
+    // Non-loopback remote/LAN proxy host configured
+    true
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn system_proxy() -> Option<String> {
+    for k in ["http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
+        if let Ok(v) = std::env::var(k) {
+            if is_live_proxy_endpoint(&v) {
+                return Some(format!("متغیر پروکسی {k} تنظیم شده ({})", v.trim()));
+            }
+        }
+    }
+    let mode = run_gsettings(&["get", "org.gnome.system.proxy", "mode"])?;
+    match mode.as_str() {
+        "" | "none" => None,
+        "auto" => {
+            // GNOME `auto` mode with an empty autoconfig-url is inactive (common false positive).
+            let pac = run_gsettings(&["get", "org.gnome.system.proxy", "autoconfig-url"]).unwrap_or_default();
+            if !pac.is_empty() && pac != "none" {
+                Some(format!("پروکسی خودکار سیستم (PAC) فعال است ({pac})"))
+            } else {
+                None
+            }
+        }
+        "manual" => {
+            for proto in ["http", "https", "socks"] {
+                let schema = format!("org.gnome.system.proxy.{proto}");
+                let host = run_gsettings(&["get", &schema, "host"]).unwrap_or_default();
+                let port: u16 = run_gsettings(&["get", &schema, "port"])
+                    .and_then(|p| p.parse().ok())
+                    .unwrap_or(0);
+                if !host.is_empty() && port > 0 {
+                    let endpoint = format!("{host}:{port}");
+                    if is_live_proxy_endpoint(&endpoint) {
+                        return Some(format!("پروکسی سیستم فعال است ({proto}: {endpoint})"));
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
 }
 
 fn proxy_listeners(sys: &System) -> Vec<String> {
@@ -168,6 +306,23 @@ mod tests {
             assert!(proc_listed(yes, &vm), "expected VM match: {yes}");
         }
         assert!(!proc_listed("Code.exe", &vm));
+    }
+
+    #[test]
+    fn proxy_endpoint_validation() {
+        for inactive in ["", "  ", "none", "direct", "off", "false", "0", "http://", "http://127.0.0.1:0", "http://127.0.0.1:1"] {
+            assert!(!is_live_proxy_endpoint(inactive), "should ignore inactive proxy: {inactive}");
+        }
+        for remote in ["http://proxy.uni.edu:8080", "socks5://192.168.1.50:1080", "10.0.0.2:3128"] {
+            assert!(is_live_proxy_endpoint(remote), "should detect remote proxy: {remote}");
+        }
+        // A live local listener MUST be detected
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(is_live_proxy_endpoint(&format!("http://127.0.0.1:{port}")));
+        drop(listener);
+        // Once closed, the stale loopback URL must NOT trigger a false positive
+        assert!(!is_live_proxy_endpoint(&format!("http://127.0.0.1:{port}")));
     }
 
     #[test]
@@ -301,17 +456,21 @@ fn disable_system_proxy() -> bool {
 
 #[cfg(all(unix, not(target_os = "macos")))]
 fn disable_system_proxy() -> bool {
-    if let Ok(out) = std::process::Command::new("gsettings").args(["get", "org.gnome.system.proxy", "mode"]).output() {
-        let mode = String::from_utf8_lossy(&out.stdout);
-        let mode = mode.trim().trim_matches('\'');
-        if !mode.is_empty() && mode != "none" {
-            return std::process::Command::new("gsettings")
-                .args(["set", "org.gnome.system.proxy", "mode", "none"])
-                .status()
-                .map_or(false, |s| s.success());
+    let mut changed = false;
+    for k in ["http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
+        if std::env::var_os(k).is_some() {
+            std::env::remove_var(k);
+            changed = true;
         }
     }
-    false
+    if let Some(mode) = run_gsettings(&["get", "org.gnome.system.proxy", "mode"]) {
+        if !mode.is_empty() && mode != "none" {
+            if run_gsettings(&["set", "org.gnome.system.proxy", "mode", "none"]).is_some() {
+                changed = true;
+            }
+        }
+    }
+    changed
 }
 
 /// Closes running VPN/proxy apps, proxy port listeners, and disables system proxy when possible.
