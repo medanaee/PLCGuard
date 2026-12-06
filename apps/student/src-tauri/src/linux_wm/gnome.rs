@@ -210,12 +210,17 @@ class PLCGuardController {
         try { win.stick(); } catch (_) {}
         try { win.raise(); } catch (_) {}
 
-        let rect = this._pinnedRect;
-        if (!rect && Main && Main.layoutManager && Main.layoutManager.primaryMonitor) {
-            const m = Main.layoutManager.primaryMonitor;
-            rect = { x: m.x, y: m.y, width: m.width, height: m.height };
+        let rect = this._pinnedRect ? { ...this._pinnedRect } : null;
+        const pm = (Main && Main.layoutManager) ? Main.layoutManager.primaryMonitor : null;
+        if (!rect && pm) {
+            rect = { x: pm.x, y: pm.y, width: pm.width, height: pm.height };
         }
         if (rect && rect.width > 0 && rect.height > 0) {
+            // CRITICAL: Never match the exact monitor width+height on an undecorated window,
+            // otherwise Mutter treats it as legacy-fullscreen and hides the top bar & Ubuntu Dock!
+            if (pm && rect.width >= pm.width && rect.height >= pm.height) {
+                rect.height = Math.max(100, pm.height - 2);
+            }
             try {
                 win.move_resize_frame(false, rect.x, rect.y, rect.width, rect.height);
             } catch (_) {}

@@ -15,6 +15,7 @@ struct App {
 
 static OVERLAY_ON: AtomicBool = AtomicBool::new(false);
 static OVERLAY_CLICKABLE: AtomicBool = AtomicBool::new(false);
+static ELEVATING: AtomicBool = AtomicBool::new(false);
 static VPN_ON: AtomicBool = AtomicBool::new(false);
 static SOUND_ON: AtomicBool = AtomicBool::new(false);
 static LAST_NOTIFY_ID: std::sync::LazyLock<Mutex<String>> = std::sync::LazyLock::new(|| Mutex::new(String::new()));
@@ -146,11 +147,13 @@ fn linux_monitor_rect(app: &AppHandle) -> Option<linux_wm::OverlayRect> {
     let m = app.primary_monitor().ok()??;
     let p = m.position();
     let s = m.size();
+    // Keep height 2px shorter than exact monitor height so GNOME Mutter never treats
+    // this undecorated overlay as legacy-fullscreen (which hides the top bar & Ubuntu Dock).
     Some(linux_wm::OverlayRect {
         x: p.x,
         y: p.y,
         width: s.width as i32,
-        height: s.height as i32,
+        height: (s.height as i32 - 2).max(100),
     })
 }
 
@@ -170,8 +173,9 @@ fn linux_force_overlay_top(app: &AppHandle, w: &tauri::WebviewWindow) {
         let sf = m.scale_factor();
         let p = m.position().to_logical::<f64>(sf);
         let s = m.size().to_logical::<f64>(sf);
+        let h = (s.height - 2.0).max(100.0);
         let _ = w.set_position(tauri::Position::Logical(tauri::LogicalPosition::new(p.x, p.y)));
-        let _ = w.set_size(tauri::Size::Logical(tauri::LogicalSize::new(s.width, s.height)));
+        let _ = w.set_size(tauri::Size::Logical(tauri::LogicalSize::new(s.width, h)));
     }
     linux_wm::pin_overlay_async(linux_monitor_rect(app), click_through);
 }
@@ -232,7 +236,12 @@ fn sync_overlay(app: &AppHandle, payload: Option<OverlayPayload>) {
             let sf = m.scale_factor();
             let p = m.position().to_logical::<f64>(sf);
             let s = m.size().to_logical::<f64>(sf);
-            b = b.position(p.x, p.y).inner_size(s.width, s.height);
+            let h = if cfg!(all(unix, not(target_os = "macos"))) {
+                (s.height - 2.0).max(100.0)
+            } else {
+                s.height
+            };
+            b = b.position(p.x, p.y).inner_size(s.width, h);
         }
         if let Ok(w) = b.build() {
             let _ = w.set_background_color(Some(tauri::window::Color(0, 0, 0, 0)));
@@ -635,53 +644,109 @@ async fn refresh_my_uploads(st: State<'_, App>) -> Result<Vec<plcguard_core::pro
 /// On Linux, accepts the user's `sudo` password from the in-app dialog, verifies it, and relaunches as root.
 #[tauri::command]
 async fn relaunch_elevated(app: AppHandle, st: State<'_, App>, password: Option<String>) -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    if ELEVATING.swap(true, Ordering::SeqCst) {
+        return Ok(());
+    }
+    let exe = match std::env::current_exe() {
+        Ok(e) => e,
+        Err(e) => {
+            ELEVATING.store(false, Ordering::SeqCst);
+            return Err(e.to_string());
+        }
+    };
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         use std::io::Write;
         use std::process::{Command, Stdio};
         let pw = password.unwrap_or_default();
         if pw.is_empty() {
+            ELEVATING.store(false, Ordering::SeqCst);
             return Err("لطفاً رمز عبور sudo را وارد کنید".into());
         }
-        // Verify password first before closing the current window.
-        let mut check = Command::new("sudo")
-            .args(["-S", "-k", "-v"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("اجرای sudo ناموفق بود: {e}"))?;
-        if let Some(mut stdin) = check.stdin.take() {
-            let _ = writeln!(stdin, "{pw}");
-        }
-        let out = check.wait_with_output().map_err(|e| e.to_string())?;
-        if !out.status.success() {
-            return Err("رمز عبور sudo اشتباه است".into());
+        // 1. Verify password first while keeping the current window open.
+        let pw_check = pw.clone();
+        let verify_res = tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+            let mut check = Command::new("sudo")
+                .args(["-S", "-k", "-v"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("اجرای sudo ناموفق بود: {e}"))?;
+            if let Some(mut stdin) = check.stdin.take() {
+                let _ = writeln!(stdin, "{pw_check}");
+            }
+            let out = check.wait_with_output().map_err(|e| e.to_string())?;
+            if !out.status.success() {
+                return Err("رمز عبور sudo اشتباه است".into());
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        if let Err(e) = verify_res {
+            ELEVATING.store(false, Ordering::SeqCst);
+            return Err(e);
         }
 
         let eng = st.engine.lock().unwrap().clone();
         if let Some(e) = eng {
             e.stop().await;
         }
-        let _ = Command::new("xhost").arg("+SI:localuser:root").status();
-        let mut env_args = linux_wm::preserved_session_env_for_sudo();
-        env_args.push("GDK_BACKEND=x11".to_string());
-        env_args.push("WEBKIT_DISABLE_DMABUF_RENDERER=1".to_string());
-        env_args.push("__NV_DISABLE_EXPLICIT_SYNC=1".to_string());
-        let mut child = Command::new("sudo")
+
+        // 2. While the current window stays visible (no premature disappear!), install & activate
+        //    the Linux DE extension/script as root via `--install-linux-wm` and wait for completion.
+        let exe_install = exe.clone();
+        let pw_install = pw.clone();
+        let mut base_env = linux_wm::preserved_session_env_for_sudo();
+        base_env.push("GDK_BACKEND=x11".to_string());
+        base_env.push("WEBKIT_DISABLE_DMABUF_RENDERER=1".to_string());
+        base_env.push("__NV_DISABLE_EXPLICIT_SYNC=1".to_string());
+        let env_for_install = base_env.clone();
+
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            let _ = Command::new("xhost").arg("+SI:localuser:root").status();
+            if let Ok(mut helper) = Command::new("sudo")
+                .args(["-S", "env"])
+                .args(&env_for_install)
+                .arg(&exe_install)
+                .arg("--install-linux-wm")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                if let Some(mut stdin) = helper.stdin.take() {
+                    let _ = writeln!(stdin, "{pw_install}");
+                }
+                let _ = helper.wait();
+            }
+        })
+        .await;
+
+        // 3. Now launch ONE SINGLE elevated root instance (with PLCGUARD_POST_INSTALL_RESTART=1
+        //    so it never re-spawns or clones) and immediately close this non-root window.
+        let mut launch_env = base_env;
+        launch_env.push("PLCGUARD_POST_INSTALL_RESTART=1".to_string());
+        let mut child = match Command::new("sudo")
             .args(["-S", "-b", "env"])
-            .args(&env_args)
+            .args(&launch_env)
             .arg(&exe)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|e| format!("اجرای نسخه روت ناموفق بود: {e}"))?;
+        {
+            Ok(c) => c,
+            Err(e) => {
+                ELEVATING.store(false, Ordering::SeqCst);
+                return Err(format!("اجرای نسخه روت ناموفق بود: {e}"));
+            }
+        };
         if let Some(mut stdin) = child.stdin.take() {
             let _ = writeln!(stdin, "{pw}");
         }
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        std::thread::sleep(std::time::Duration::from_millis(250));
         app.exit(0);
         return Ok(());
     }
@@ -735,8 +800,12 @@ fn main() {
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        // When running as root on Linux, install/activate the DE extension (and soft-restart GNOME X11 if needed)
-        // and perform a clean one-time full app restart before opening any windows.
+        if args.iter().any(|a| a == "--install-linux-wm") {
+            linux_wm::run_install_helper();
+            return;
+        }
+        // When launched directly as root on Linux, install/activate the DE extension
+        // and replace the process in-place via exec() before opening any windows (never clones).
         if linux_wm::prepare_and_maybe_restart_before_ui() {
             return;
         }

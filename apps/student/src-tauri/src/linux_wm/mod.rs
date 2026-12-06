@@ -157,13 +157,33 @@ fn has_native_bridge(de: &DesktopEnv) -> bool {
     )
 }
 
+/// Runs synchronously as a standalone helper (`--install-linux-wm`) to install & activate
+/// the DE extension/script before the elevated GUI instance starts.
+pub fn run_install_helper() {
+    let ctx = SessionContext::discover();
+    if !ctx.is_root {
+        return;
+    }
+    if !has_native_bridge(&ctx.desktop_env) {
+        x11_fallback::prepare_compositor(&ctx);
+        return;
+    }
+    if ping_for_de(&ctx) {
+        return;
+    }
+    for outer_try in 0..2 {
+        if install_and_activate_for_de(&ctx) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(600 + outer_try * 500));
+    }
+}
+
 /// Runs synchronously on Linux startup BEFORE the Tauri UI opens, ONLY when running as root.
 /// If the DE extension/script is not yet active and we haven't already performed a post-install
 /// restart, it installs & activates the extension (including a gentle GNOME Shell soft-restart on X11
-/// while preserving all existing extensions, dock, and taskbar), then cleanly restarts the entire
-/// PLCGuard process (`PLCGUARD_POST_INSTALL_RESTART=1`) so the app comes back fresh with the
-/// extension active.
-/// Returns `true` if the current process has spawned its clean replacement and should exit immediately.
+/// while preserving all existing extensions, dock, and taskbar), then cleanly replaces the current
+/// process in-place via POSIX `exec()` (`PLCGUARD_POST_INSTALL_RESTART=1`) so there is NEVER a clone.
 pub fn prepare_and_maybe_restart_before_ui() -> bool {
     let ctx = SessionContext::discover();
     if !ctx.is_root {
@@ -205,22 +225,15 @@ pub fn prepare_and_maybe_restart_before_ui() -> bool {
         st.native_ready = ready;
     }
 
-    // After installing/activating a fresh extension/script, perform a clean full restart of the app
-    // once so the new window is created after the compositor/extension is fully loaded.
+    // After installing/activating a fresh extension/script, replace this process in-place via exec()
+    // so the new GUI starts after the extension is loaded, with ZERO possibility of spawning a clone.
     if !already_restarted {
         if let Ok(exe) = std::env::current_exe() {
+            use std::os::unix::process::CommandExt;
             let mut cmd = std::process::Command::new(&exe);
             cmd.env("PLCGUARD_POST_INSTALL_RESTART", "1");
-            if cmd
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .is_ok()
-            {
-                thread::sleep(Duration::from_millis(250));
-                return true;
-            }
+            // `exec()` replaces the current process image and only returns on error.
+            let _ = cmd.exec();
         }
     }
 

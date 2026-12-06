@@ -159,7 +159,7 @@ function AdminGate({ os }: { os?: string }) {
                 />
               </div>
               <Button type="submit" className="w-full" disabled={busy || !pw}>
-                {busy ? "در حال بررسی رمز و اجرای مجدد با روت…" : "تأیید و اجرا با دسترسی روت"}
+                {busy ? "در حال نصب اکستنشن و راه‌اندازی مجدد با روت…" : "تأیید و اجرا با دسترسی روت"}
               </Button>
             </form>
           ) : (
