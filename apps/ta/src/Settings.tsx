@@ -14,6 +14,7 @@ export function Settings({ s }: { s: Snapshot }) {
   const [warn, setWarn] = useState(String(s.silence_warn_s));
   const [tol, setTol] = useState(String(s.presence_tolerance_s));
   const [roster, setRoster] = useState("");
+  const [appendText, setAppendText] = useState("");
   const [savedRosters, setSavedRosters] = useState<SavedRoster[]>([]);
   const [peer, setPeer] = useState("");
   const [msg, setMsg] = useState<string | null>(null);
@@ -34,7 +35,15 @@ export function Settings({ s }: { s: Snapshot }) {
   });
   const rost = useMutation({
     mutationFn: (text?: string) => invoke<number>("set_roster", { text: text ?? roster }),
-    onSuccess: (n) => setMsg(`${n} دانشجو ثبت و بین TAها همگام شد`),
+    onSuccess: (n) => setMsg(`کل لیست جایگزین شد: ${n} دانشجو ثبت و بین TAها همگام شد`),
+    onError: (e) => setMsg(String(e)),
+  });
+  const appendRost = useMutation({
+    mutationFn: (text: string) => invoke<[number, number]>("append_roster", { text }),
+    onSuccess: ([added, total]) => {
+      setAppendText("");
+      setMsg(added > 0 ? `${added} دانشجوی جدید به لیست اضافه شد (مجموع: ${total} نفر)` : `همه شماره‌ها از قبل در لیست بودند (مجموع: ${total} نفر)`);
+    },
     onError: (e) => setMsg(String(e)),
   });
   const decide = useMutation({ mutationFn: (v: { id: string; ok: boolean }) => invoke("decide_join", { taId: v.id, approve: v.ok }) });
@@ -154,8 +163,31 @@ export function Settings({ s }: { s: Snapshot }) {
                   </div>
                 </div>
               )}
-              <Textarea className="num" dir="ltr" rows={7} placeholder={"810101234,علی رضایی\n810101235,سارا احمدی"} value={roster} onChange={(e) => setRoster(e.target.value)} />
-              <Button disabled={!roster.trim() || s.phase === "ended" || rost.isPending} onClick={() => rost.mutate(roster)}>ثبت و همگام‌سازی</Button>
+              <div className="space-y-2 rounded-md border p-2.5">
+                <div>
+                  <Label className="font-semibold">جایگزینی کل لیست دانشجوها</Label>
+                  <p className="mt-0.5 text-[11px] text-muted-foreground">
+                    ثبت این بخش کل لیست فعلی را پاک کرده و با لیست زیر جایگزین می‌کند.
+                  </p>
+                </div>
+                <Textarea className="num" dir="ltr" rows={6} placeholder={"810101234,علی رضایی\n810101235,سارا احمدی"} value={roster} onChange={(e) => setRoster(e.target.value)} />
+                <Button disabled={!roster.trim() || s.phase === "ended" || rost.isPending} onClick={() => rost.mutate(roster)}>
+                  جایگزینی و همگام‌سازی کل لیست
+                </Button>
+              </div>
+
+              <div className="space-y-2 rounded-md border border-primary/30 bg-primary/5 p-2.5">
+                <div>
+                  <Label className="font-semibold">افزودن به لیست فعلی (Append)</Label>
+                  <p className="mt-0.5 text-[11px] text-muted-foreground">
+                    دانشجوهای زیر بدون حذف نفرات قبلی به لیست فعلی اضافه می‌شوند.
+                  </p>
+                </div>
+                <Textarea className="num" dir="ltr" rows={3} placeholder={"810109999,مهدی رضایی"} value={appendText} onChange={(e) => setAppendText(e.target.value)} />
+                <Button variant="outline" disabled={!appendText.trim() || s.phase === "ended" || appendRost.isPending} onClick={() => appendRost.mutate(appendText)}>
+                  {appendRost.isPending ? "در حال افزودن…" : "افزودن به لیست فعلی"}
+                </Button>
+              </div>
             </>
           ) : (
             <p className="text-xs text-muted-foreground">لیست از TA مرکزی همگام می‌شود.</p>

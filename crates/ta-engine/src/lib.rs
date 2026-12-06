@@ -1045,9 +1045,8 @@ impl TaEngine {
         self.inn.accept_authored(&a);
     }
 
-    /// Lines of `81XXXXXXX[,name]` (comma, tab or space separated).
-    pub fn set_roster(&self, text: &str) -> R<usize> {
-        let ex = self.central()?;
+    /// Parses lines of `81XXXXXXX[,name]` (comma, tab, semicolon or space separated).
+    fn parse_roster_lines(text: &str) -> R<Vec<RosterEntry>> {
         let mut v: Vec<RosterEntry> = vec![];
         for (n, line) in text.lines().enumerate() {
             let line = line.trim();
@@ -1065,10 +1064,45 @@ impl TaEngine {
                 v.push(RosterEntry { id: id.into(), name: name.into() });
             }
         }
+        Ok(v)
+    }
+
+    /// Replaces the entire roster with lines of `81XXXXXXX[,name]`.
+    pub fn set_roster(&self, text: &str) -> R<usize> {
+        let ex = self.central()?;
+        let v = Self::parse_roster_lines(text)?;
         let version = self.inn.roster.lock().unwrap_or_else(|e| e.into_inner()).0 + 1;
         let n = v.len();
         self.publish(&ex, TaPayload::Roster { version, students: v });
         Ok(n)
+    }
+
+    /// Appends lines of `81XXXXXXX[,name]` to the existing roster without removing current students.
+    /// Returns `(added_count, total_count)`.
+    pub fn append_roster(&self, text: &str) -> R<(usize, usize)> {
+        let ex = self.central()?;
+        let incoming = Self::parse_roster_lines(text)?;
+        if incoming.is_empty() {
+            return Err("حداقل یک شماره دانشجویی معتبر وارد کنید".into());
+        }
+        let (version, mut merged) = {
+            let r = self.inn.roster.lock().unwrap_or_else(|e| e.into_inner());
+            (r.0 + 1, r.1.clone())
+        };
+        let mut added = 0usize;
+        for entry in incoming {
+            if let Some(existing) = merged.iter_mut().find(|r| r.id == entry.id) {
+                if existing.name.trim().is_empty() && !entry.name.trim().is_empty() {
+                    existing.name = entry.name;
+                }
+            } else {
+                merged.push(entry);
+                added += 1;
+            }
+        }
+        let total = merged.len();
+        self.publish(&ex, TaPayload::Roster { version, students: merged });
+        Ok((added, total))
     }
 
     pub fn start_exam(&self) -> R<()> {

@@ -120,6 +120,18 @@ async fn relaunch_elevated(app: AppHandle, password: Option<String>) -> Result<(
                 }
             }
         }
+        if let Ok(user) = std::env::var("USER") {
+            let u = user.trim();
+            if !u.is_empty() && u != "root" {
+                env_args.push(format!("PLCGUARD_REAL_USER={u}"));
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            let h = home.trim();
+            if !h.is_empty() && h != "/root" {
+                env_args.push(format!("PLCGUARD_REAL_HOME={h}"));
+            }
+        }
         env_args.push("GDK_BACKEND=x11".to_string());
         env_args.push("WEBKIT_DISABLE_DMABUF_RENDERER=1".to_string());
         let mut child = Command::new("sudo")
@@ -229,20 +241,26 @@ fn grant_offline(st: State<'_, App>, student: String, allow: bool) -> Result<(),
     st.eng.grant_offline(&student, allow)
 }
 
-/// Decrypts the student's offline log and saves it as CSV in Documents/PLCGuard.
+/// Decrypts the student's offline log and saves it as CSV in the user's export folder.
 #[tauri::command]
 fn save_offline_log(app: AppHandle, st: State<'_, App>, student: String) -> Result<String, String> {
     let csv = st.eng.offline_log_csv(&student)?;
-    let dir = app.path().document_dir().map_err(|e| e.to_string())?.join("PLCGuard");
+    let dir = resolve_export_dir(&app);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = dir.join(format!("offline-{student}.csv"));
     std::fs::write(&path, csv).map_err(|e| e.to_string())?;
+    chown_export_path(&dir);
     Ok(path.to_string_lossy().into_owned())
 }
 
 #[tauri::command]
 fn set_roster(st: State<'_, App>, text: String) -> Result<usize, String> {
     st.eng.set_roster(&text)
+}
+
+#[tauri::command]
+fn append_roster(st: State<'_, App>, text: String) -> Result<(usize, usize), String> {
+    st.eng.append_roster(&text)
 }
 
 #[tauri::command]
@@ -327,7 +345,123 @@ fn set_max_upload_mb(st: State<'_, App>, max_mb: u32) -> Result<(), String> {
     st.eng.set_max_upload_mb(max_mb)
 }
 
+#[cfg(all(unix, not(target_os = "macos")))]
+fn resolve_linux_real_user() -> Option<(u32, u32, std::path::PathBuf)> {
+    let lookup_name = |name: &str| -> Option<(u32, u32, std::path::PathBuf)> {
+        let content = std::fs::read_to_string("/etc/passwd").ok()?;
+        for line in content.lines() {
+            let p: Vec<&str> = line.split(':').collect();
+            if p.len() >= 6 && p[0] == name {
+                let uid = p[2].parse::<u32>().ok()?;
+                let gid = p[3].parse::<u32>().ok()?;
+                if uid != 0 {
+                    return Some((uid, gid, std::path::PathBuf::from(p[5])));
+                }
+            }
+        }
+        None
+    };
+    let lookup_uid = |target: u32| -> Option<(u32, u32, std::path::PathBuf)> {
+        let content = std::fs::read_to_string("/etc/passwd").ok()?;
+        for line in content.lines() {
+            let p: Vec<&str> = line.split(':').collect();
+            if p.len() >= 6 && p[2].parse::<u32>().ok() == Some(target) {
+                let gid = p[3].parse::<u32>().ok()?;
+                return Some((target, gid, std::path::PathBuf::from(p[5])));
+            }
+        }
+        None
+    };
+
+    for key in ["PLCGUARD_REAL_USER", "SUDO_USER"] {
+        if let Ok(u) = std::env::var(key) {
+            let u = u.trim();
+            if !u.is_empty() && u != "root" {
+                if let Some(info) = lookup_name(u) {
+                    return Some(info);
+                }
+            }
+        }
+    }
+    for key in ["PLCGUARD_REAL_UID", "PKEXEC_UID", "SUDO_UID"] {
+        if let Ok(s) = std::env::var(key) {
+            if let Ok(uid) = s.trim().parse::<u32>() {
+                if uid != 0 {
+                    if let Some(info) = lookup_uid(uid) {
+                        return Some(info);
+                    }
+                }
+            }
+        }
+    }
+    // Fallback: scan /run/user/<uid> (>= 1000) for the active desktop user session
+    if let Ok(entries) = std::fs::read_dir("/run/user") {
+        let mut uids: Vec<u32> = entries
+            .flatten()
+            .filter_map(|e| e.file_name().to_string_lossy().parse::<u32>().ok())
+            .filter(|&u| u >= 1000)
+            .collect();
+        uids.sort();
+        for uid in uids {
+            if let Some(info) = lookup_uid(uid) {
+                if info.2.is_dir() {
+                    return Some(info);
+                }
+            }
+        }
+    }
+    // Fallback: explicit PLCGUARD_REAL_HOME
+    if let Ok(h) = std::env::var("PLCGUARD_REAL_HOME") {
+        let p = std::path::PathBuf::from(h.trim());
+        if p.is_dir() && p != std::path::Path::new("/root") {
+            return Some((1000, 1000, p));
+        }
+    }
+    None
+}
+
+/// Ensures files/folders exported while running as root on Linux are owned by the real desktop user.
+fn chown_export_path(path: &std::path::Path) {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if firewall::is_admin() {
+            if let Some((uid, gid, _)) = resolve_linux_real_user() {
+                let owner = format!("{uid}:{gid}");
+                let _ = std::process::Command::new("chown")
+                    .args(["-R", &owner, &path.to_string_lossy()])
+                    .status();
+            }
+        }
+    }
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    {
+        let _ = path;
+    }
+}
+
+/// Resolves a human-accessible export directory with multi-step fallbacks.
+/// On Linux when running as root (`sudo`), resolves the real desktop user's
+/// `Downloads/PLCGuard` -> `Documents/PLCGuard` -> `Desktop/PLCGuard` -> `~/PLCGuard` -> `/tmp/PLCGuard-exports`
+/// so exported reports & student files NEVER end up trapped inside `/root/PLCGuard`.
 fn resolve_export_dir(app: &AppHandle) -> std::path::PathBuf {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some((_, _, home)) = resolve_linux_real_user() {
+            for sub in ["Downloads", "Documents", "Desktop"] {
+                let cand = home.join(sub);
+                if cand.is_dir() {
+                    return cand.join("PLCGuard");
+                }
+            }
+            if home.is_dir() && home != std::path::Path::new("/root") {
+                return home.join("PLCGuard");
+            }
+        }
+        // If running as root and no real user home was found, use /tmp rather than /root
+        if firewall::is_admin() {
+            return std::path::PathBuf::from("/tmp/PLCGuard-exports");
+        }
+    }
     if let Ok(d) = app.path().document_dir() {
         return d.join("PLCGuard");
     }
@@ -349,54 +483,76 @@ fn now_secs() -> u64 {
 
 #[tauri::command]
 fn export_upload(app: AppHandle, st: State<'_, App>, file_id: String) -> Result<String, String> {
-    let dir = resolve_export_dir(&app).join("uploads");
-    st.eng.export_upload(&file_id, &dir)
+    let base = resolve_export_dir(&app);
+    let dir = base.join("uploads");
+    let res = st.eng.export_upload(&file_id, &dir)?;
+    chown_export_path(&base);
+    Ok(res)
 }
 
 #[tauri::command]
 fn export_all_uploads(app: AppHandle, st: State<'_, App>) -> Result<(usize, String), String> {
-    let path = resolve_export_dir(&app).join(format!("exam-files-{}.zip", now_secs()));
-    st.eng.export_uploads_zip(&path)
+    let base = resolve_export_dir(&app);
+    let path = base.join(format!("exam-files-{}.zip", now_secs()));
+    let res = st.eng.export_uploads_zip(&path)?;
+    chown_export_path(&base);
+    Ok(res)
 }
 
 #[tauri::command]
 fn export_student_uploads_zip(app: AppHandle, st: State<'_, App>, student_id: String) -> Result<(usize, String), String> {
-    let path = resolve_export_dir(&app).join(format!("files-{}-{}.zip", student_id, now_secs()));
-    st.eng.export_student_uploads_zip(&student_id, &path)
+    let base = resolve_export_dir(&app);
+    let path = base.join(format!("files-{}-{}.zip", student_id, now_secs()));
+    let res = st.eng.export_student_uploads_zip(&student_id, &path)?;
+    chown_export_path(&base);
+    Ok(res)
 }
 
 #[tauri::command]
 fn export_student_report_zip(app: AppHandle, st: State<'_, App>, student_id: String) -> Result<String, String> {
-    let path = resolve_export_dir(&app).join(format!("report-{}-{}.zip", student_id, now_secs()));
-    st.eng.export_student_zip(&student_id, &path, false)
+    let base = resolve_export_dir(&app);
+    let path = base.join(format!("report-{}-{}.zip", student_id, now_secs()));
+    let res = st.eng.export_student_zip(&student_id, &path, false)?;
+    chown_export_path(&base);
+    Ok(res)
 }
 
 #[tauri::command]
 fn export_student_all_zip(app: AppHandle, st: State<'_, App>, student_id: String) -> Result<String, String> {
-    let path = resolve_export_dir(&app).join(format!("student-full-{}-{}.zip", student_id, now_secs()));
-    st.eng.export_student_zip(&student_id, &path, true)
+    let base = resolve_export_dir(&app);
+    let path = base.join(format!("student-full-{}-{}.zip", student_id, now_secs()));
+    let res = st.eng.export_student_zip(&student_id, &path, true)?;
+    chown_export_path(&base);
+    Ok(res)
 }
 
 #[tauri::command]
 fn export_all_data_zip(app: AppHandle, st: State<'_, App>) -> Result<String, String> {
-    let path = resolve_export_dir(&app).join(format!("exam-full-{}.zip", now_secs()));
-    st.eng.export_all_data_zip(&path)
+    let base = resolve_export_dir(&app);
+    let path = base.join(format!("exam-full-{}.zip", now_secs()));
+    let res = st.eng.export_all_data_zip(&path)?;
+    chown_export_path(&base);
+    Ok(res)
 }
 
 #[tauri::command]
 fn export_reports_zip(app: AppHandle, st: State<'_, App>) -> Result<String, String> {
-    let path = resolve_export_dir(&app).join(format!("exam-reports-{}.zip", now_secs()));
-    st.eng.export_reports_zip(&path)
+    let base = resolve_export_dir(&app);
+    let path = base.join(format!("exam-reports-{}.zip", now_secs()));
+    let res = st.eng.export_reports_zip(&path)?;
+    chown_export_path(&base);
+    Ok(res)
 }
 
-/// Writes a CSV into the user's Documents/PLCGuard folder and returns its path.
+/// Writes a CSV into the user's export folder and returns its path.
 #[tauri::command]
 fn save_export(app: AppHandle, st: State<'_, App>, kind: String) -> Result<String, String> {
-    let dir = app.path().document_dir().map_err(|e| e.to_string())?.join("PLCGuard");
+    let dir = resolve_export_dir(&app);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let ts = now_secs();
     let path = dir.join(format!("exam-{kind}-{ts}.csv"));
     std::fs::write(&path, st.eng.export_csv(&kind)).map_err(|e| e.to_string())?;
+    chown_export_path(&dir);
     Ok(path.to_string_lossy().into_owned())
 }
 
@@ -432,7 +588,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             admin_status, fix_firewall, relaunch_elevated,
-            get_snapshot, default_allowlist, save_default_allowlist, default_params, save_default_params, saved_rosters, save_roster_preset, delete_roster_preset, student_detail, signal_student, grant_offline, save_offline_log, create_exam, join_exam, cancel_join, decide_join, update_spec, refresh_required_bssid, set_roster, start_exam, pause_exam, resume_exam, end_exam, clear_overlay, add_peer, reset_exam, save_export,
+            get_snapshot, default_allowlist, save_default_allowlist, default_params, save_default_params, saved_rosters, save_roster_preset, delete_roster_preset, student_detail, signal_student, grant_offline, save_offline_log, create_exam, join_exam, cancel_join, decide_join, update_spec, refresh_required_bssid, set_roster, append_roster, start_exam, pause_exam, resume_exam, end_exam, clear_overlay, add_peer, reset_exam, save_export,
             stage_file_chunk, add_shared_file, remove_shared_file, set_files_visible, set_uploads_open, set_max_upload_mb, export_upload, export_all_uploads, export_student_uploads_zip, export_student_report_zip, export_student_all_zip, export_all_data_zip, export_reports_zip
         ])
         .run(tauri::generate_context!())
