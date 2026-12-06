@@ -20,9 +20,26 @@ fn bail<T>(m: &str) -> Result<T, E> {
 
 pub async fn start_listener(inn: &Arc<Inner>, want: u16) -> Result<(), String> {
     let port = if want == 0 { DEFAULT_PORT } else { want };
-    let l = match TcpListener::bind(("0.0.0.0", port)).await {
-        Ok(l) => l,
-        Err(_) => TcpListener::bind(("0.0.0.0", 0)).await.map_err(|e| e.to_string())?,
+    // Retry binding the fixed default port briefly (up to ~2.4s) so an elevated relaunch
+    // cleanly reclaims port 47820 as soon as the previous non-elevated instance exits,
+    // instead of falling back to a random ephemeral port (e.g. 34075).
+    let mut bound = None;
+    let attempts = if want == 0 { 12 } else { 1 };
+    for i in 0..attempts {
+        match TcpListener::bind(("0.0.0.0", port)).await {
+            Ok(l) => {
+                bound = Some(l);
+                break;
+            }
+            Err(_) if i + 1 < attempts => {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            Err(_) => break,
+        }
+    }
+    let l = match bound {
+        Some(l) => l,
+        None => TcpListener::bind(("0.0.0.0", 0)).await.map_err(|e| e.to_string())?,
     };
     inn.port.store(l.local_addr().map_err(|e| e.to_string())?.port(), Ordering::Relaxed);
     let inn = inn.clone();

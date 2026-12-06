@@ -429,6 +429,25 @@ export function Dashboard() {
   return (
     <div className="flex h-full flex-col">
       <Header s={s} />
+      {s.pending.length > 0 && (
+        <div className="border-b-2 border-warn bg-warn/15 px-3 py-2">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <span className="font-bold text-warn">درخواست عضویت TA جدید:</span>
+            {s.pending.map((p) => (
+              <div key={p.ta_id} className="flex items-center gap-2 rounded-md border border-warn/40 bg-card px-2.5 py-1">
+                <span className="font-semibold">{p.name}</span>
+                <span className="num text-[11px] text-muted-foreground">{p.ta_id}</span>
+                <Button size="sm" className="h-6 px-2.5 text-xs" onClick={() => invoke("decide_join", { taId: p.ta_id, approve: true })}>
+                  تأیید
+                </Button>
+                <Button size="sm" variant="outline" className="h-6 px-2.5 text-xs" onClick={() => invoke("decide_join", { taId: p.ta_id, approve: false })}>
+                  رد
+                </Button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
       {!open && (
         <nav className="flex gap-1 border-b bg-card px-3">
           {tabs.map(([k, label]) => (

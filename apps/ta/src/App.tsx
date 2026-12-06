@@ -31,68 +31,66 @@ function TaAdminBanner({ isAdmin, os }: { isAdmin: boolean; os?: string }) {
   };
 
   return (
-    <div className="mx-auto max-w-6xl px-6 pt-4">
-      <div className="rounded-lg border-2 border-warn bg-warn/10 p-3 text-xs">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-start gap-2">
-            <ShieldAlert className="mt-0.5 size-4 shrink-0 text-warn" />
-            <div>
-              <div className="font-bold text-warn">برنامه TA بدون دسترسی مدیر (Admin / Root) اجرا شده است</div>
-              <p className="mt-0.5 text-muted-foreground">
-                برای باز کردن خودکار پورت فایروال سیستم‌عامل (تا دانشجویان و سایر TAها بتوانند وصل شوند)، با دسترسی مدیر اجرا کنید.
-              </p>
-            </div>
+    <div className="w-full border-b-2 border-warn bg-warn/15 px-4 py-2.5 text-xs">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-start gap-2">
+          <ShieldAlert className="mt-0.5 size-4 shrink-0 text-warn" />
+          <div>
+            <div className="font-bold text-warn">برنامه TA بدون دسترسی مدیر (Admin / Root) اجرا شده است</div>
+            <p className="mt-0.5 text-muted-foreground">
+              برای باز کردن خودکار پورت فایروال سیستم‌عامل (تا دانشجویان و سایر TAها بتوانند وصل شوند)، با دسترسی مدیر اجرا کنید.
+            </p>
           </div>
-          {!drawerOpen && (
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={busy}
-              onClick={() => (isLinux ? setDrawerOpen(true) : runElevate())}
-            >
-              {busy ? "در حال بازکردن مجدد…" : "اجرا با دسترسی مدیر و بازکردن فایروال"}
-            </Button>
-          )}
         </div>
-        {drawerOpen && isLinux && (
-          <form
-            className="mt-3 flex flex-wrap items-end gap-2 rounded-md border bg-card p-3"
-            onSubmit={(e) => {
-              e.preventDefault();
-              if (!busy && pw) runElevate(pw);
+        {!drawerOpen && (
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={busy}
+            onClick={() => (isLinux ? setDrawerOpen(true) : runElevate())}
+          >
+            {busy ? "در حال بازکردن مجدد…" : "اجرا با دسترسی مدیر و بازکردن فایروال"}
+          </Button>
+        )}
+      </div>
+      {drawerOpen && isLinux && (
+        <form
+          className="mt-2.5 flex flex-wrap items-end gap-2 rounded-md border bg-card p-3"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!busy && pw) runElevate(pw);
+          }}
+        >
+          <div className="min-w-52 flex-1">
+            <Label>رمز عبور sudo لینوکس</Label>
+            <Input
+              type="password"
+              dir="ltr"
+              autoFocus
+              placeholder="sudo password"
+              value={pw}
+              onChange={(e) => setPw(e.target.value)}
+            />
+          </div>
+          <Button type="submit" size="sm" disabled={busy || !pw}>
+            {busy ? "در حال اجرا با روت…" : "تأیید و اجرا با روت"}
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={busy}
+            onClick={() => {
+              setDrawerOpen(false);
+              setPw("");
+              setErr(null);
             }}
           >
-            <div className="min-w-52 flex-1">
-              <Label>رمز عبور sudo لینوکس</Label>
-              <Input
-                type="password"
-                dir="ltr"
-                autoFocus
-                placeholder="sudo password"
-                value={pw}
-                onChange={(e) => setPw(e.target.value)}
-              />
-            </div>
-            <Button type="submit" size="sm" disabled={busy || !pw}>
-              {busy ? "در حال اجرا با روت…" : "تأیید و اجرا با روت"}
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              disabled={busy}
-              onClick={() => {
-                setDrawerOpen(false);
-                setPw("");
-                setErr(null);
-              }}
-            >
-              انصراف
-            </Button>
-          </form>
-        )}
-        {err && <p className="mt-2 rounded bg-danger/10 p-1.5 text-danger">{err}</p>}
-      </div>
+            انصراف
+          </Button>
+        </form>
+      )}
+      {err && <p className="mt-2 rounded bg-danger/10 p-1.5 text-danger">{err}</p>}
     </div>
   );
 }

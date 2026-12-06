@@ -133,8 +133,9 @@ async fn relaunch_elevated(app: AppHandle, password: Option<String>) -> Result<(
             .map_err(|e| format!("اجرای نسخه روت ناموفق بود: {e}"))?;
         if let Some(mut stdin) = child.stdin.take() {
             let _ = writeln!(stdin, "{pw}");
+            let _ = stdin.flush();
         }
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        std::thread::sleep(std::time::Duration::from_millis(80));
         app.exit(0);
         return Ok(());
     }
