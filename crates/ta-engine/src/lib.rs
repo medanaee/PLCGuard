@@ -226,6 +226,7 @@ pub(crate) struct Inner {
     pub peers: Mutex<HashMap<String, PeerRow>>,
     pub dialing: Mutex<HashSet<String>>,
     pub pending: Mutex<HashMap<String, PendingJoin>>,
+    pub join_cancel: Mutex<Option<oneshot::Sender<()>>>,
     pub auth_tx: broadcast::Sender<Authored>,
     pub live_tx: broadcast::Sender<EventRecord>,
     pub lib_tx: broadcast::Sender<Vec<LibEntry>>,
@@ -938,6 +939,7 @@ impl TaEngine {
             peers: Mutex::new(HashMap::new()),
             dialing: Mutex::new(HashSet::new()),
             pending: Mutex::new(HashMap::new()),
+            join_cancel: Mutex::new(None),
             auth_tx,
             live_tx,
             lib_tx,
@@ -1164,15 +1166,30 @@ impl TaEngine {
     }
 
     /// Non-central TA: ask the central TA for a certificate. Resolves once approved.
+    /// If `central_addr` is empty, automatically discovers the central TA on the local network
+    /// via UDP beacon + mDNS using `room`. Cancellable via `cancel_join()`.
     pub async fn join_exam(&self, room: &str, central_addr: &str, ta_name: &str) -> R<()> {
         if self.inn.exam().is_some() {
             return Err("آزمون قبلاً تنظیم شده است".into());
         }
-        let ex = net::join(&self.inn, room, central_addr, ta_name).await?;
+        let (tx, rx) = oneshot::channel();
+        if let Some(prev) = self.inn.join_cancel.lock().unwrap_or_else(|e| e.into_inner()).replace(tx) {
+            let _ = prev.send(());
+        }
+        let res = net::join(&self.inn, room, central_addr, ta_name, rx).await;
+        self.inn.join_cancel.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let (ex, resolved_addr) = res?;
         self.inn.persist_exam(&ex);
         self.inn.activate(ex);
-        net::dial(&self.inn, central_addr.to_string());
+        net::dial(&self.inn, resolved_addr);
         Ok(())
+    }
+
+    /// Cancels an in-flight `join_exam` request (whether discovering or waiting for central TA approval).
+    pub fn cancel_join(&self) {
+        if let Some(tx) = self.inn.join_cancel.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = tx.send(());
+        }
     }
 
     /// Leave the current exam on this machine and wipe its local data
@@ -1203,6 +1220,11 @@ impl TaEngine {
 
     pub fn add_peer(&self, addr: &str) {
         net::dial(&self.inn, addr.to_string());
+    }
+
+    /// Actual TCP port this TA server is listening on (usually 47820).
+    pub fn listen_port(&self) -> u16 {
+        self.inn.port.load(Ordering::Relaxed)
     }
 
     /// kind = "summary" | "events"

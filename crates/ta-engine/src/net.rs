@@ -582,6 +582,7 @@ async fn peer_conn(inn: Arc<Inner>, mut s: TcpStream, first: Option<Frame>, addr
 // ----------------------------------------------------------- TA enrolment
 
 async fn join_handler(inn: Arc<Inner>, mut s: TcpStream, ta_id: String, name: String, pubkey: PubKey) -> Result<(), E> {
+    use tokio::io::AsyncReadExt;
     let Some(ex) = inn.exam() else { return bail("no exam") };
     let Signer::Root(root) = &ex.signer else {
         write_frame(&mut s, &Frame::JoinDenied).await?;
@@ -591,27 +592,121 @@ async fn join_handler(inn: Arc<Inner>, mut s: TcpStream, ta_id: String, name: St
     inn.pending.lock().unwrap_or_else(|e| e.into_inner()).insert(ta_id.clone(), PendingJoin { name: name.clone(), pubkey, decide: Some(tx) });
     inn.dirty();
     write_frame(&mut s, &Frame::JoinPending).await?;
-    let ok = matches!(timeout(Duration::from_secs(15 * 60), rx).await, Ok(Ok(true)));
+    let mut eof_buf = [0u8; 8];
+    let decision = tokio::select! {
+        r = timeout(Duration::from_secs(15 * 60), rx) => match r {
+            Ok(Ok(true)) => Some(true),
+            _ => Some(false),
+        },
+        // If the joining TA cancels and drops the TCP connection, immediately clear the pending entry.
+        _ = s.read(&mut eof_buf) => None,
+    };
     inn.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&ta_id);
     inn.dirty();
-    if ok {
-        let cert = Signed::new(root, CTX_CERT, &Cert { ta_id, name, pubkey, exam_id: ex.exam_id.clone() });
-        write_frame(&mut s, &Frame::JoinGranted { root: ex.root, exam_id: ex.exam_id.clone(), cert }).await?;
-    } else {
-        write_frame(&mut s, &Frame::JoinDenied).await?;
+    match decision {
+        Some(true) => {
+            let cert = Signed::new(root, CTX_CERT, &Cert { ta_id, name, pubkey, exam_id: ex.exam_id.clone() });
+            write_frame(&mut s, &Frame::JoinGranted { root: ex.root, exam_id: ex.exam_id.clone(), cert }).await?;
+        }
+        Some(false) => {
+            let _ = write_frame(&mut s, &Frame::JoinDenied).await;
+        }
+        None => {}
     }
     Ok(())
 }
 
-pub async fn join(inn: &Arc<Inner>, room: &str, addr: &str, name: &str) -> Result<Exam, String> {
+/// Auto-discovers the central TA's `ip:port` for `room` using both UDP broadcast beacons
+/// (`DISCOVERY_UDP_PORT`) and mDNS (`MDNS_SERVICE`), cancellable via `cancel`.
+async fn discover_central_addr(room: &str, cancel: &mut oneshot::Receiver<()>) -> Result<String, E> {
+    let want_rc = normalise_room_code(room).to_lowercase();
+    if want_rc.is_empty() {
+        return bail("کد اتاق نامعتبر است");
+    }
+
+    let (found_tx, mut found_rx) = mpsc::channel::<String>(8);
+
+    // 1. UDP beacon listener (works even when mDNS multicast is blocked on university Wi-Fi)
+    let udp_tx = found_tx.clone();
+    let udp_rc = want_rc.clone();
+    let udp_task = tokio::spawn(async move {
+        let Ok(sock) = tokio::net::UdpSocket::bind(("0.0.0.0", DISCOVERY_UDP_PORT)).await else { return };
+        let mut buf = [0u8; 256];
+        while let Ok((n, from)) = sock.recv_from(&mut buf).await {
+            let Ok(text) = std::str::from_utf8(&buf[..n]) else { continue };
+            let parts: Vec<&str> = text.trim().split('|').collect();
+            if parts.len() >= 4 && parts[0] == "PLCGUARD" {
+                let rc = normalise_room_code(parts[1]).to_lowercase();
+                let port: u16 = parts[2].parse().unwrap_or(DEFAULT_PORT);
+                let ta_id = parts[3];
+                if rc == udp_rc && ta_id == "central" {
+                    let _ = udp_tx.send(format!("{}:{}", from.ip(), port)).await;
+                    break;
+                }
+            }
+        }
+    });
+
+    // 2. mDNS listener
+    let mdns_tx = found_tx.clone();
+    let mdns_rc = want_rc.clone();
+    let mdns_daemon = mdns_sd::ServiceDaemon::new().ok();
+    if let Some(ref d) = mdns_daemon {
+        if let Ok(rx) = d.browse(MDNS_SERVICE) {
+            std::thread::spawn(move || {
+                while let Ok(ev) = rx.recv() {
+                    if let mdns_sd::ServiceEvent::ServiceResolved(info) = ev {
+                        let same = info.get_property_val_str("rc").map(|s| s.to_lowercase()) == Some(mdns_rc.clone());
+                        let id = info.get_property_val_str("id").unwrap_or("");
+                        if same && id == "central" {
+                            if let Some(ip) = info.get_addresses_v4().into_iter().next() {
+                                let _ = mdns_tx.blocking_send(format!("{}:{}", ip, info.get_port()));
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    let res = tokio::select! {
+        _ = &mut *cancel => bail("درخواست عضویت لغو شد"),
+        got = timeout(Duration::from_secs(12), found_rx.recv()) => match got {
+            Ok(Some(addr)) => Ok(addr),
+            _ => bail("TA مرکزی در شبکه محلی پیدا نشد؛ در صورت متفاوت بودن شبکه، آدرس IP را دستی وارد کنید"),
+        },
+    };
+
+    udp_task.abort();
+    if let Some(d) = mdns_daemon {
+        let _ = d.shutdown();
+    }
+    res
+}
+
+pub async fn join(inn: &Arc<Inner>, room: &str, addr: &str, name: &str, mut cancel: oneshot::Receiver<()>) -> Result<(Exam, String), String> {
     let _ = inn;
-    let r: Result<Exam, E> = async {
-        let mut s = timeout(Duration::from_secs(5), TcpStream::connect(addr)).await??;
+    let r: Result<(Exam, String), E> = async {
+        let resolved_addr = if addr.trim().is_empty() {
+            discover_central_addr(room, &mut cancel).await?
+        } else {
+            addr.trim().to_string()
+        };
+
+        let mut s = tokio::select! {
+            _ = &mut cancel => return bail("درخواست عضویت لغو شد"),
+            c = timeout(Duration::from_secs(5), TcpStream::connect(&resolved_addr)) => c??,
+        };
         let id = Identity::generate();
         let ta_id = format!("ta-{}", &Nonce16::random().to_hex()[..6]);
         write_frame(&mut s, &Frame::JoinRequest { ta_id: ta_id.clone(), name: name.into(), pubkey: id.pubkey() }).await?;
         loop {
-            match timeout(Duration::from_secs(16 * 60), read_frame::<_, Frame>(&mut s)).await?? {
+            let frame = tokio::select! {
+                _ = &mut cancel => return bail("درخواست عضویت لغو شد"),
+                f = timeout(Duration::from_secs(16 * 60), read_frame::<_, Frame>(&mut s)) => f??,
+            };
+            match frame {
                 Frame::JoinPending => continue,
                 Frame::JoinDenied => return bail("مرکز درخواست را رد کرد"),
                 Frame::JoinGranted { root, exam_id, cert } => {
@@ -622,15 +717,18 @@ pub async fn join(inn: &Arc<Inner>, room: &str, addr: &str, name: &str) -> Resul
                     if cert.signer != root || c.pubkey != id.pubkey() || c.exam_id != exam_id {
                         return bail("گواهی نامعتبر");
                     }
-                    return Ok(Exam {
-                        room: plcguard_core::crypto::room_code(&root),
-                        exam_id,
-                        root,
-                        signer: Signer::Ta { id, cert },
-                        is_central: false,
-                        ta_id,
-                        ta_name: name.into(),
-                    });
+                    return Ok((
+                        Exam {
+                            room: plcguard_core::crypto::room_code(&root),
+                            exam_id,
+                            root,
+                            signer: Signer::Ta { id, cert },
+                            is_central: false,
+                            ta_id,
+                            ta_name: name.into(),
+                        },
+                        resolved_addr,
+                    ));
                 }
                 _ => return bail("پاسخ نامعتبر"),
             }

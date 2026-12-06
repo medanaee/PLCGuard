@@ -98,18 +98,35 @@ export function Setup() {
               <Input className="num text-center tracking-widest" dir="ltr" placeholder="XXXX-XXXX" maxLength={9} value={room} onChange={(e) => setRoom(e.target.value.toUpperCase())} />
             </div>
             <div>
-              <Label>آدرس TA مرکزی</Label>
-              <Input className="num" dir="ltr" placeholder="192.168.1.10" value={addr} onChange={(e) => setAddr(e.target.value)} />
+              <Label>آدرس TA مرکزی (اختیاری — در شبکه محلی خودکار پیدا می‌شود)</Label>
+              <Input className="num" dir="ltr" placeholder="خالی = جستجوی خودکار (یا 192.168.1.10)" value={addr} onChange={(e) => setAddr(e.target.value)} disabled={join.isPending} />
             </div>
             <div>
               <Label>نام شما</Label>
-              <Input value={joinName} onChange={(e) => setJoinName(e.target.value)} />
+              <Input value={joinName} onChange={(e) => setJoinName(e.target.value)} disabled={join.isPending} />
             </div>
-            {join.isPending && <p className="text-xs text-warn">منتظر تأیید TA مرکزی…</p>}
+            {join.isPending && (
+              <p className="text-xs text-warn">
+                {addr.trim() ? "منتظر تأیید TA مرکزی…" : "در حال یافتن TA مرکزی و انتظار برای تأیید…"}
+              </p>
+            )}
             {join.error && <p className="text-xs text-danger">{String(join.error)}</p>}
-            <Button className="w-full" variant="outline" disabled={!room.trim() || !addr.trim() || !joinName.trim() || join.isPending} onClick={() => join.mutate()}>
-              درخواست عضویت
-            </Button>
+            <div className="flex gap-2">
+              <Button className="flex-1" variant="outline" disabled={!room.trim() || !joinName.trim() || join.isPending} onClick={() => join.mutate()}>
+                {join.isPending ? "در انتظار تأیید…" : "درخواست عضویت"}
+              </Button>
+              {join.isPending && (
+                <Button
+                  variant="danger"
+                  onClick={() => {
+                    invoke("cancel_join").catch(() => {});
+                    join.reset();
+                  }}
+                >
+                  لغو
+                </Button>
+              )}
+            </div>
           </CardContent>
         </Card>
       </div>

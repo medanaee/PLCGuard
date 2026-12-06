@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod firewall;
+
 use plcguard_ta_engine::{DefaultParams, SavedRoster, Snapshot, StudentDetail, TaConfig, TaEngine};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -56,7 +58,123 @@ fn delete_roster_preset(st: State<'_, App>, id: String) -> Vec<SavedRoster> {
 }
 
 #[tauri::command]
+fn admin_status(st: State<'_, App>) -> serde_json::Value {
+    let port = st.eng.listen_port();
+    serde_json::json!({
+        "is_admin": firewall::is_admin(),
+        "os": std::env::consts::OS,
+        "port": port,
+    })
+}
+
+#[tauri::command]
+async fn fix_firewall(st: State<'_, App>) -> Result<firewall::FirewallResult, String> {
+    let port = st.eng.listen_port();
+    tauri::async_runtime::spawn_blocking(move || firewall::ensure_ta_firewall_open(port))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Restarts the TA app with Administrator (Windows) or Root (Linux via sudo password / macOS) privileges
+/// so it can automatically open the OS firewall inbound ports for students and secondary TAs.
+#[tauri::command]
+async fn relaunch_elevated(app: AppHandle, password: Option<String>) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let pw = password.unwrap_or_default();
+        if pw.is_empty() {
+            return Err("لطفاً رمز عبور sudo را وارد کنید".into());
+        }
+        let mut check = Command::new("sudo")
+            .args(["-S", "-k", "-v"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("اجرای sudo ناموفق بود: {e}"))?;
+        if let Some(mut stdin) = check.stdin.take() {
+            let _ = writeln!(stdin, "{pw}");
+        }
+        let out = check.wait_with_output().map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err("رمز عبور sudo اشتباه است".into());
+        }
+        let _ = Command::new("xhost").arg("+SI:localuser:root").status();
+        let mut env_args = Vec::new();
+        for k in [
+            "DISPLAY",
+            "XAUTHORITY",
+            "WAYLAND_DISPLAY",
+            "XDG_RUNTIME_DIR",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "XDG_CURRENT_DESKTOP",
+            "DESKTOP_SESSION",
+            "XDG_SESSION_TYPE",
+        ] {
+            if let Ok(v) = std::env::var(k) {
+                if !v.trim().is_empty() {
+                    env_args.push(format!("{k}={v}"));
+                }
+            }
+        }
+        env_args.push("GDK_BACKEND=x11".to_string());
+        env_args.push("WEBKIT_DISABLE_DMABUF_RENDERER=1".to_string());
+        let mut child = Command::new("sudo")
+            .args(["-S", "-b", "env"])
+            .args(&env_args)
+            .arg(&exe)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("اجرای نسخه روت ناموفق بود: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = writeln!(stdin, "{pw}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        app.exit(0);
+        return Ok(());
+    }
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    {
+        let _ = password;
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            std::process::Command::new("powershell")
+                .args([
+                    "-NoProfile",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-Command",
+                    &format!("Start-Process -FilePath '{}' -Verb RunAs", exe.display()),
+                ])
+                .creation_flags(0x0800_0000)
+                .spawn()
+                .map_err(|e| e.to_string())?;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let script = format!("do shell script \"'{}' >/dev/null 2>&1 &\" with administrator privileges", exe.display());
+            std::process::Command::new("osascript")
+                .args(["-e", &script])
+                .spawn()
+                .map_err(|e| e.to_string())?;
+        }
+        app.exit(0);
+        Ok(())
+    }
+}
+
+#[tauri::command]
 async fn create_exam(st: State<'_, App>, name: String, ta_name: String, allowlist: Vec<String>, room_prefix: Option<String>) -> Result<String, String> {
+    let port = st.eng.listen_port();
+    std::thread::spawn(move || {
+        let _ = firewall::ensure_ta_firewall_open(port);
+    });
     let eng = st.eng.clone();
     tauri::async_runtime::spawn_blocking(move || eng.create_exam(&name, &ta_name, allowlist, room_prefix.as_deref().unwrap_or("")))
         .await
@@ -65,7 +183,17 @@ async fn create_exam(st: State<'_, App>, name: String, ta_name: String, allowlis
 
 #[tauri::command]
 async fn join_exam(st: State<'_, App>, room: String, addr: String, ta_name: String) -> Result<(), String> {
-    st.eng.join_exam(&room, &with_port(&addr), &ta_name).await
+    let port = st.eng.listen_port();
+    std::thread::spawn(move || {
+        let _ = firewall::ensure_ta_firewall_open(port);
+    });
+    let target = if addr.trim().is_empty() { String::new() } else { with_port(&addr) };
+    st.eng.join_exam(&room, &target, &ta_name).await
+}
+
+#[tauri::command]
+fn cancel_join(st: State<'_, App>) {
+    st.eng.cancel_join()
 }
 
 #[tauri::command]
@@ -293,11 +421,17 @@ fn main() {
             });
             let eng = tauri::async_runtime::block_on(TaEngine::open(TaConfig { data_dir: dir, listen_port: 0 }, sink))
                 .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+            let port = eng.listen_port();
+            // Automatically open the OS firewall inbound ports on startup when running with Admin/Root rights.
+            std::thread::spawn(move || {
+                let _ = firewall::ensure_ta_firewall_open(port);
+            });
             app.manage(App { eng: Arc::new(eng) });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            get_snapshot, default_allowlist, save_default_allowlist, default_params, save_default_params, saved_rosters, save_roster_preset, delete_roster_preset, student_detail, signal_student, grant_offline, save_offline_log, create_exam, join_exam, decide_join, update_spec, refresh_required_bssid, set_roster, start_exam, pause_exam, resume_exam, end_exam, clear_overlay, add_peer, reset_exam, save_export,
+            admin_status, fix_firewall, relaunch_elevated,
+            get_snapshot, default_allowlist, save_default_allowlist, default_params, save_default_params, saved_rosters, save_roster_preset, delete_roster_preset, student_detail, signal_student, grant_offline, save_offline_log, create_exam, join_exam, cancel_join, decide_join, update_spec, refresh_required_bssid, set_roster, start_exam, pause_exam, resume_exam, end_exam, clear_overlay, add_peer, reset_exam, save_export,
             stage_file_chunk, add_shared_file, remove_shared_file, set_files_visible, set_uploads_open, set_max_upload_mb, export_upload, export_all_uploads, export_student_uploads_zip, export_student_report_zip, export_student_all_zip, export_all_data_zip, export_reports_zip
         ])
         .run(tauri::generate_context!())
