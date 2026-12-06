@@ -274,6 +274,9 @@ fn sync_overlay(app: &AppHandle, payload: Option<OverlayPayload>) {
 
 #[tauri::command]
 async fn start_session(app: AppHandle, st: State<'_, App>, room_code: String, student_id: String, manual: Vec<String>) -> Result<(), String> {
+    if !plcguard_student_engine::fw::is_admin() {
+        return Err("برنامه باید با دسترسی مدیر (Admin / Root) اجرا شود".into());
+    }
     if st.engine.lock().unwrap().is_some() {
         return Err("قبلاً شروع شده است".into());
     }
@@ -389,6 +392,14 @@ fn focus_main_window(app: AppHandle) {
             let _ = w.emit("focus-notifications", ());
         }
     });
+}
+
+#[tauri::command]
+fn admin_status() -> serde_json::Value {
+    serde_json::json!({
+        "is_admin": plcguard_student_engine::fw::is_admin(),
+        "os": std::env::consts::OS,
+    })
 }
 
 #[tauri::command]
@@ -722,9 +733,22 @@ fn main() {
         plcguard_student_engine::fw::cleanup_leftovers(); // manual escape hatch
         return;
     }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        // When running as root on Linux, install/activate the DE extension (and soft-restart GNOME X11 if needed)
+        // and perform a clean one-time full app restart before opening any windows.
+        if linux_wm::prepare_and_maybe_restart_before_ui() {
+            return;
+        }
+    }
+    let is_admin = plcguard_student_engine::fw::is_admin();
     tauri::Builder::default()
         .manage(App::default())
-        .setup(|app| {
+        .setup(move |app| {
+            // Strict rule: when NOT running as Admin/Root, do NOT open the overlay and do NOT run any WM/fallback.
+            if !is_admin {
+                return Ok(());
+            }
             #[cfg(all(unix, not(target_os = "macos")))]
             linux_wm::init_on_startup();
             let h = app.handle().clone();
@@ -746,7 +770,7 @@ fn main() {
             );
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![start_session, leave_session, overlay_set_clickable, focus_main_window, linux_wm_status, get_state, relaunch_elevated, vpn_status, close_unauthorized, enable_firewall, run_selftest, request_offline, start_offline, finish_offline, stage_file_chunk, download_file, upload_file, delete_upload, refresh_my_uploads])
+        .invoke_handler(tauri::generate_handler![start_session, leave_session, overlay_set_clickable, focus_main_window, admin_status, linux_wm_status, get_state, relaunch_elevated, vpn_status, close_unauthorized, enable_firewall, run_selftest, request_offline, start_offline, finish_offline, stage_file_chunk, download_file, upload_file, delete_upload, refresh_my_uploads])
         .on_window_event(|window, event| {
             if window.label() != "main" {
                 return;

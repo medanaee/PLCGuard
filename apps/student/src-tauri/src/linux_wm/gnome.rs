@@ -417,6 +417,7 @@ fn detect_gnome_major_version(ctx: &SessionContext) -> u32 {
 }
 
 /// Automatically installs and activates the GNOME Shell extension with multiple fallbacks and retries.
+/// Preserves ALL existing user extensions (including Ubuntu Dock / Dash-to-Dock / AppIndicators / Taskbar).
 /// Zero user clicks required.
 pub fn install_and_activate(ctx: &SessionContext) -> bool {
     let major = detect_gnome_major_version(ctx);
@@ -455,26 +456,83 @@ pub fn install_and_activate(ctx: &SessionContext) -> bool {
             "true",
         ],
     );
-    let _ = ctx.run_as_user(
-        "dconf",
-        &[
-            "write",
-            "/org/gnome/shell/disable-extension-version-validation",
-            "true",
-        ],
-    );
 
     // 4. Already alive?
     if ping(ctx) {
         return true;
     }
 
-    // 5. Multi-fallback activation with retries
-    for attempt in 0..5 {
-        // Fallback A: gnome-extensions CLI
+    // 5. Try enabling cleanly without restarting GNOME Shell first (preserves all existing extensions!)
+    if try_enable_loop(ctx, 3) {
+        return true;
+    }
+
+    // 6. On GNOME X11, a newly written extension directory may require a gentle in-place
+    //    GNOME Shell reload so Mutter rescans ~/.local/share/gnome-shell/extensions.
+    //    NEVER kill gnome-shell on Wayland (that would terminate the user's session!).
+    if is_x11_session(ctx) {
+        soft_restart_gnome_shell_x11(ctx);
+        if try_enable_loop(ctx, 4) {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn is_x11_session(ctx: &SessionContext) -> bool {
+    let st = ctx.xdg_session_type.to_lowercase();
+    if st == "x11" {
+        return true;
+    }
+    if st == "wayland" {
+        return false;
+    }
+    ctx.wayland_display.is_empty() && !ctx.display.is_empty()
+}
+
+/// Performs a gentle in-place GNOME Shell reload on X11 ONLY (keeps open apps, dock, taskbar & extensions intact).
+fn soft_restart_gnome_shell_x11(ctx: &SessionContext) {
+    // Method 1: Meta.restart via D-Bus Eval (cleanest if enabled)
+    let eval_ok = ctx
+        .dbus_call_string(
+            "org.gnome.Shell",
+            "/org/gnome/Shell",
+            "org.gnome.Shell.Eval",
+            Some("Meta.restart('PLCGuard')"),
+        )
+        .map(|s| s.contains("true"))
+        .unwrap_or(false);
+
+    // Method 2: SIGHUP to gnome-shell on X11 triggers an in-place soft reload without closing windows
+    if !eval_ok {
+        let _ = ctx.run_as_user("pkill", &["-HUP", "-x", "gnome-shell"]);
+    }
+
+    // Wait for GNOME Shell D-Bus to come back up (up to ~4.5s)
+    thread::sleep(Duration::from_millis(1200));
+    for _ in 0..10 {
+        let alive = ctx
+            .dbus_call_string(
+                "org.gnome.Shell",
+                "/org/gnome/Shell",
+                "org.gnome.Shell.Extensions.ListExtensions",
+                None,
+            )
+            .is_ok();
+        if alive {
+            break;
+        }
+        thread::sleep(Duration::from_millis(350));
+    }
+}
+
+fn try_enable_loop(ctx: &SessionContext, attempts: u64) -> bool {
+    for attempt in 0..attempts {
+        // Primary & safest: gnome-extensions enable (never touches other extensions like Ubuntu Dock!)
         let _ = ctx.run_as_user("gnome-extensions", &["enable", EXTENSION_UUID]);
 
-        // Fallback B: D-Bus org.gnome.Shell.Extensions.EnableExtension
+        // Secondary & safe: D-Bus EnableExtension (also appends cleanly without overwriting)
         let _ = ctx.dbus_call_string(
             "org.gnome.Shell",
             "/org/gnome/Shell",
@@ -482,10 +540,10 @@ pub fn install_and_activate(ctx: &SessionContext) -> bool {
             Some(EXTENSION_UUID),
         );
 
-        // Fallback C: Direct gsettings enabled-extensions array update (and remove from disabled-extensions)
-        ensure_in_gsettings_enabled(ctx);
+        // Tertiary: safe merge into gsettings enabled-extensions ONLY while preserving all existing UUIDs
+        ensure_in_gsettings_enabled_safe(ctx);
 
-        // Fallback D: Reload extension via D-Bus if Shell already knows the UUID
+        // Reload extension if Shell already discovered it
         let _ = ctx.dbus_call_string(
             "org.gnome.Shell",
             "/org/gnome/Shell",
@@ -498,23 +556,67 @@ pub fn install_and_activate(ctx: &SessionContext) -> bool {
             return true;
         }
     }
-
     false
 }
 
-fn ensure_in_gsettings_enabled(ctx: &SessionContext) {
-    if let Ok(out) = ctx.run_as_user("gsettings", &["get", "org.gnome.shell", "enabled-extensions"]) {
+/// Safely adds our UUID to `org.gnome.shell enabled-extensions` WITHOUT ever wiping out
+/// existing extensions (such as `ubuntu-dock@ubuntu.com`, `ding@rastersoft.com`, `ubuntu-appindicators@ubuntu.com`).
+fn ensure_in_gsettings_enabled_safe(ctx: &SessionContext) {
+    let mut existing: Vec<String> = Vec::new();
+
+    // 1. Collect currently enabled extensions from `gnome-extensions list --enabled`
+    if let Ok(out) = ctx.run_as_user("gnome-extensions", &["list", "--enabled"]) {
         if out.status.success() {
-            let current = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !current.contains(EXTENSION_UUID) {
-                let updated = append_gsettings_str_array(&current, EXTENSION_UUID);
-                let _ = ctx.run_as_user(
-                    "gsettings",
-                    &["set", "org.gnome.shell", "enabled-extensions", &updated],
-                );
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let u = line.trim();
+                if !u.is_empty() && !existing.iter().any(|x| x == u) {
+                    existing.push(u.to_string());
+                }
             }
         }
     }
+
+    // 2. Collect from `gsettings get org.gnome.shell enabled-extensions`
+    let gsettings_raw = ctx
+        .run_as_user("gsettings", &["get", "org.gnome.shell", "enabled-extensions"])
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+
+    let Some(raw) = gsettings_raw else {
+        // If we cannot even read gsettings reliably, DO NOT write to it (prevents wiping user's dock/extensions!).
+        return;
+    };
+
+    if let Some(inner) = raw.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        for part in inner.split(',') {
+            let u = part.trim().trim_matches('\'').trim_matches('"').trim();
+            if !u.is_empty() && !existing.iter().any(|x| x == u) {
+                existing.push(u.to_string());
+            }
+        }
+    }
+
+    // Already present? Nothing to touch!
+    if existing.iter().any(|x| x == EXTENSION_UUID) && raw.contains(EXTENSION_UUID) {
+        return;
+    }
+
+    existing.push(EXTENSION_UUID.to_string());
+    let formatted = format!(
+        "[{}]",
+        existing
+            .iter()
+            .map(|u| format!("'{u}'"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let _ = ctx.run_as_user(
+        "gsettings",
+        &["set", "org.gnome.shell", "enabled-extensions", &formatted],
+    );
+
+    // Only remove our own UUID from disabled-extensions if it somehow landed there
     if let Ok(out) = ctx.run_as_user("gsettings", &["get", "org.gnome.shell", "disabled-extensions"]) {
         if out.status.success() {
             let current = String::from_utf8_lossy(&out.stdout).trim().to_string();

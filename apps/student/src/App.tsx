@@ -107,6 +107,74 @@ function Notices({ vpn, ai, vm, onClosed }: { vpn: string[]; ai: string[]; vm: s
   );
 }
 
+/** Full-screen hard gate shown when the app is NOT running as Administrator (Windows) or Root (Linux). */
+function AdminGate({ os }: { os?: string }) {
+  const [pw, setPw] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const isLinux = os ? os === "linux" : navigator.userAgent.toLowerCase().includes("linux");
+
+  const runElevate = async (password?: string) => {
+    setBusy(true);
+    setErr(null);
+    try {
+      await invoke("relaunch_elevated", { password: password ?? null });
+    } catch (e) {
+      setErr(String(e));
+    }
+    setBusy(false);
+  };
+
+  return (
+    <div className="flex flex-1 items-center justify-center py-8">
+      <Card className="w-full max-w-md border-2 border-warn/70">
+        <CardHeader className="text-center">
+          <Lock className="mx-auto mb-2 size-11 text-warn" />
+          <CardTitle className="text-lg">نیاز به اجرای برنامه با دسترسی مدیر</CardTitle>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          <p className="text-center text-xs leading-relaxed text-muted-foreground">
+            {isLinux
+              ? "برنامه با دسترسی روت (Root) اجرا نشده است. برای شروع کار، رمز عبور sudo سیستم را وارد کنید تا برنامه با دسترسی کامل مجدداً اجرا شود."
+              : "برنامه با دسترسی مدیر (Administrator) اجرا نشده است. برای ادامه، روی دکمه زیر کلیک کنید تا برنامه با دسترسی مدیر ریستارت شود."}
+          </p>
+
+          {isLinux ? (
+            <form
+              className="space-y-3"
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!busy && pw) runElevate(pw);
+              }}
+            >
+              <div>
+                <Label>رمز عبور sudo لینوکس</Label>
+                <Input
+                  type="password"
+                  dir="ltr"
+                  autoFocus
+                  placeholder="sudo password"
+                  value={pw}
+                  onChange={(e) => setPw(e.target.value)}
+                />
+              </div>
+              <Button type="submit" className="w-full" disabled={busy || !pw}>
+                {busy ? "در حال بررسی رمز و اجرای مجدد با روت…" : "تأیید و اجرا با دسترسی روت"}
+              </Button>
+            </form>
+          ) : (
+            <Button className="w-full" disabled={busy} onClick={() => runElevate()}>
+              {busy ? "در حال ریستارت با دسترسی مدیر…" : "اجرا با دسترسی مدیر (ریستارت برنامه)"}
+            </Button>
+          )}
+
+          {err && <p className="rounded bg-danger/10 p-2 text-center text-xs text-danger">{err}</p>}
+        </CardContent>
+      </Card>
+    </div>
+  );
+}
+
 function AdminNotice({ isAdmin, os }: { isAdmin: boolean; os?: string }) {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [pw, setPw] = useState("");
@@ -875,8 +943,16 @@ function useMellowSound(active: boolean) {
 
 function Shell() {
   const { started, state, setState, setStarted, setLoginError } = useStore();
-  useMellowSound(Boolean(started && state && !state.finished && state.sound));
+  const admin = useQuery({
+    queryKey: ["admin-status"],
+    queryFn: () => invoke<{ is_admin: boolean; os: string }>("admin_status"),
+    staleTime: Infinity,
+  });
+  const isAdmin = admin.data?.is_admin === true;
+
+  useMellowSound(Boolean(isAdmin && started && state && !state.finished && state.sound));
   useEffect(() => {
+    if (!isAdmin) return;
     invoke<UiState | null>("get_state").then((s) => {
       if (s) {
         setStarted(true);
@@ -900,7 +976,7 @@ function Shell() {
     return () => {
       un.then((f) => f());
     };
-  }, []);
+  }, [isAdmin]);
 
   return (
     <main className="mx-auto flex min-h-full max-w-2xl flex-col gap-3 p-4">
@@ -909,7 +985,17 @@ function Shell() {
         <h1 className="text-base font-semibold">PLCGuard</h1>
         <span className="mr-auto text-xs text-muted-foreground">نسخه دانشجو</span>
       </header>
-      {started && state ? <Status s={state} /> : started ? <p className="text-muted-foreground">در حال اتصال…</p> : <Setup />}
+      {admin.isLoading ? (
+        <p className="py-12 text-center text-xs text-muted-foreground">در حال بررسی سطح دسترسی…</p>
+      ) : !isAdmin ? (
+        <AdminGate os={admin.data?.os} />
+      ) : started && state ? (
+        <Status s={state} />
+      ) : started ? (
+        <p className="text-muted-foreground">در حال اتصال…</p>
+      ) : (
+        <Setup />
+      )}
     </main>
   );
 }

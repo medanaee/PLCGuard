@@ -143,32 +143,118 @@ static STATE: LazyLock<Mutex<WmState>> = LazyLock::new(|| {
 
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
 
-/// Starts the zero-click Linux DE bridge auto-installer and background keep-on-top guard.
-/// Safe to call immediately at app startup (non-blocking).
+/// Desktop environments that have a dedicated native extension / compositor bridge
+/// and must NOT run the generic X11 `wmctrl`/`xprop` fallback.
+fn has_native_bridge(de: &DesktopEnv) -> bool {
+    matches!(
+        de,
+        DesktopEnv::Gnome
+            | DesktopEnv::Kde
+            | DesktopEnv::Cinnamon
+            | DesktopEnv::Xfce
+            | DesktopEnv::Hyprland
+            | DesktopEnv::Sway
+    )
+}
+
+/// Runs synchronously on Linux startup BEFORE the Tauri UI opens, ONLY when running as root.
+/// If the DE extension/script is not yet active and we haven't already performed a post-install
+/// restart, it installs & activates the extension (including a gentle GNOME Shell soft-restart on X11
+/// while preserving all existing extensions, dock, and taskbar), then cleanly restarts the entire
+/// PLCGuard process (`PLCGUARD_POST_INSTALL_RESTART=1`) so the app comes back fresh with the
+/// extension active.
+/// Returns `true` if the current process has spawned its clean replacement and should exit immediately.
+pub fn prepare_and_maybe_restart_before_ui() -> bool {
+    let ctx = SessionContext::discover();
+    if !ctx.is_root {
+        // Strict rule: never install extensions or run fallbacks when not running as root.
+        return false;
+    }
+
+    {
+        let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        st.ctx = ctx.clone();
+    }
+
+    let already_restarted = std::env::var("PLCGUARD_POST_INSTALL_RESTART").as_deref() == Ok("1");
+    let already_active = ping_for_de(&ctx);
+
+    if already_active {
+        let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        st.native_ready = true;
+        return false;
+    }
+
+    if !has_native_bridge(&ctx.desktop_env) {
+        x11_fallback::prepare_compositor(&ctx);
+        return false;
+    }
+
+    // Install & activate the native DE extension/script with retries
+    let mut ready = false;
+    for outer_try in 0..2 {
+        ready = install_and_activate_for_de(&ctx);
+        if ready {
+            break;
+        }
+        thread::sleep(Duration::from_millis(600 + outer_try * 500));
+    }
+
+    {
+        let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        st.native_ready = ready;
+    }
+
+    // After installing/activating a fresh extension/script, perform a clean full restart of the app
+    // once so the new window is created after the compositor/extension is fully loaded.
+    if !already_restarted {
+        if let Ok(exe) = std::env::current_exe() {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.env("PLCGUARD_POST_INSTALL_RESTART", "1");
+            if cmd
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .is_ok()
+            {
+                thread::sleep(Duration::from_millis(250));
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+/// Starts the lightweight background bridge keep-alive ONLY when running as root.
+/// Never runs when non-root, and never runs X11 fallback on DEs with a native extension/bridge.
 pub fn init_on_startup() {
     if INITIALIZED.swap(true, Ordering::SeqCst) {
         return;
     }
-    thread::spawn(|| {
-        // Refresh session context once GUI has started
-        let ctx = SessionContext::discover();
+    let ctx = SessionContext::discover();
+    if !ctx.is_root {
+        return;
+    }
+
+    thread::spawn(move || {
         {
             let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
             st.ctx = ctx.clone();
         }
 
-        // Always apply universal compositor fixes (e.g. MATE Marco compositing)
-        x11_fallback::prepare_compositor(&ctx);
-
-        // Zero-click multi-fallback installation & activation with outer retry loop
-        let mut ready = false;
-        for outer_try in 0..3 {
-            ready = install_and_activate_for_de(&ctx);
-            if ready {
-                break;
+        let native_de = has_native_bridge(&ctx.desktop_env);
+        let ready = if native_de {
+            if ping_for_de(&ctx) {
+                true
+            } else {
+                install_and_activate_for_de(&ctx)
             }
-            thread::sleep(Duration::from_millis(800 + outer_try * 700));
-        }
+        } else {
+            x11_fallback::prepare_compositor(&ctx);
+            false
+        };
 
         {
             let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -188,10 +274,10 @@ pub fn init_on_startup() {
             });
         }
 
-        // Lightweight keep-alive & fallback guard:
-        // - If native DE bridge is active, periodically verify it's still responsive (every 6s)
-        //   and re-activate if the compositor reloaded.
-        // - If falling back to X11/EWMH, reinforce above/sticky/bypass-compositor every 1.8s.
+        // Lightweight keep-alive:
+        // - On native-bridge DEs (GNOME, KDE, Cinnamon, XFCE, Hyprland, Sway): ONLY uses the native bridge,
+        //   never falls back to X11 wmctrl/xprop.
+        // - On other generic X11 WMs (MATE, Openbox, etc.): reinforces via X11 EWMH.
         let mut tick: u64 = 0;
         loop {
             let (overlay_on, native_ok, rect, ct, ctx_now) = {
@@ -205,26 +291,28 @@ pub fn init_on_startup() {
                 )
             };
 
-            if native_ok {
+            if native_de {
                 thread::sleep(Duration::from_secs(6));
                 tick += 1;
-                if overlay_on && tick % 2 == 0 {
-                    // Gently ensure overlay stays pinned via native bridge (falls back if bridge died)
+                if overlay_on && native_ok && tick % 2 == 0 {
                     let resp = send_command(WmCommand::PinOverlay {
                         title: OVERLAY_TITLE.into(),
                         rect,
                         click_through: ct,
                     });
-                    if resp.backend == "x11-fallback" {
-                        // Native bridge went away (e.g., Shell restarted) — try re-activating
-                        let revived = install_and_activate_for_de(&ctx_now);
+                    if !resp.ok {
+                        let revived = ping_for_de(&ctx_now);
                         let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
                         st.native_ready = revived;
+                    }
+                } else if !native_ok && tick % 5 == 0 {
+                    if ping_for_de(&ctx_now) {
+                        let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+                        st.native_ready = true;
                     }
                 }
             } else {
                 thread::sleep(Duration::from_millis(1800));
-                tick += 1;
                 if overlay_on {
                     let _ = x11_fallback::exec(
                         &ctx_now,
@@ -234,13 +322,6 @@ pub fn init_on_startup() {
                             click_through: ct,
                         },
                     );
-                }
-                // Periodically retry native activation (e.g. if DE finished loading after app start)
-                if tick % 15 == 0 {
-                    if ping_for_de(&ctx_now) || install_and_activate_for_de(&ctx_now) {
-                        let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
-                        st.native_ready = true;
-                    }
                 }
             }
         }
@@ -275,13 +356,28 @@ fn ping_for_de(ctx: &SessionContext) -> bool {
     }
 }
 
-/// Dispatches any `WmCommand` to the active DE bridge, automatically falling back
-/// to the generic X11/EWMH controller if the DE bridge is absent or returns an error.
+/// Dispatches any `WmCommand` to the active DE bridge when running as root.
+/// On DEs with a native extension/bridge (GNOME, KDE, Cinnamon, XFCE, Hyprland, Sway),
+/// does NOT fall back to X11 `wmctrl`/`xprop`. Only generic X11 WMs (MATE, Openbox, etc.)
+/// use `x11_fallback`.
 pub fn send_command(cmd: WmCommand) -> WmResponse {
     let ctx = {
         let st = STATE.lock().unwrap_or_else(|e| e.into_inner());
         st.ctx.clone()
     };
+
+    if !ctx.is_root {
+        return WmResponse {
+            ok: false,
+            backend: "disabled-non-root".into(),
+            data: json!({}),
+            error: Some("requires_root".into()),
+        };
+    }
+
+    if !has_native_bridge(&ctx.desktop_env) {
+        return x11_fallback::exec(&ctx, &cmd);
+    }
 
     let native_res = match ctx.desktop_env {
         DesktopEnv::Gnome => gnome::exec(&ctx, &cmd),
@@ -290,17 +386,18 @@ pub fn send_command(cmd: WmCommand) -> WmResponse {
         DesktopEnv::Xfce => xfce::exec(&ctx, &cmd),
         DesktopEnv::Hyprland => wlroots::hyprland_exec(&ctx, &cmd),
         DesktopEnv::Sway => wlroots::sway_exec(&ctx, &cmd),
-        DesktopEnv::Mate | DesktopEnv::Other(_) => Err("no dedicated bridge".into()),
+        DesktopEnv::Mate | DesktopEnv::Other(_) => unreachable!(),
     };
 
-    if let Ok(resp) = native_res {
-        if resp.ok {
-            return resp;
-        }
+    match native_res {
+        Ok(resp) => resp,
+        Err(e) => WmResponse {
+            ok: false,
+            backend: ctx.desktop_env.as_str().to_string(),
+            data: json!({}),
+            error: Some(e),
+        },
     }
-
-    // Seamless fallback to X11/EWMH
-    x11_fallback::exec(&ctx, &cmd)
 }
 
 /// High-level helper called by `main.rs` whenever the overlay is shown/updated.
