@@ -518,8 +518,12 @@ async fn close_unauthorized(st: State<'_, App>, kind: String) -> Result<plcguard
             "vpn" => vpn::close_vpn(&default_vpn()),
             "ai" => vpn::close_procs(&default_ai_procs()),
             "vm" => vpn::close_procs(&default_vm_procs()),
-            "bluetooth" | "device" => {
+            "bluetooth" => {
                 let killed = devices::disable_bluetooth_only(&std::collections::HashSet::new());
+                vpn::CloseResult { killed, failed: vec![], proxy_disabled: false }
+            }
+            "device" => {
+                let killed = devices::enforce_lockdown(&std::collections::HashSet::new());
                 vpn::CloseResult { killed, failed: vec![], proxy_disabled: false }
             }
             _ => {

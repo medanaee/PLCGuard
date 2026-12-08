@@ -50,22 +50,16 @@ function Banner({
   const isRejected = (item: string) => (rejectedItems ?? []).some(([c, it]) => c === kind && it === item);
   const hasBluetooth = kind === "device" && items.some((i) => i.startsWith("بلوتوث"));
   const hasCableOrUsb = kind === "device" && items.some((i) => !i.startsWith("بلوتوث"));
-  const showManualCloseBtn = kind !== "device" || hasBluetooth;
 
   const closeAll = async () => {
     setBusy(true);
     setNote(null);
     try {
-      const targetKind = kind === "device" ? "bluetooth" : kind;
-      const res = await invoke<CloseResult>("close_unauthorized", { kind: targetKind });
+      const res = await invoke<CloseResult>("close_unauthorized", { kind });
       if (res.failed.length > 0) {
         setNote(`بستن بعضی موارد نیاز به دسترسی مدیر یا بستن دستی دارد: ${res.failed.join("، ")}`);
       } else if (res.killed.length === 0 && !res.proxy_disabled) {
-        setNote(
-          kind === "device"
-            ? "خاموش کردن بلوتوث انجام نشد؛ لطفاً بلوتوث را دستی خاموش کنید."
-            : "برخی موارد (مثل آداپتور تونل یا سرویس پس‌زمینه) باید دستی قطع شوند."
-        );
+        setNote("برخی موارد (مثل آداپتور تونل، کابل USB یا سرویس پس‌زمینه) باید به‌صورت فیزیکی/دستی قطع شوند.");
       }
       onClosed?.();
     } catch (e) {
@@ -127,12 +121,10 @@ function Banner({
           );
         })}
       </ul>
-      {showManualCloseBtn && (
-        <Button variant="danger" size="sm" className="mt-3 w-full" disabled={busy} onClick={closeAll}>
-          <XCircle className="size-4" />
-          {busy ? "در حال انجام…" : kind === "device" ? "خاموش کردن خودکار بلوتوث" : "بستن خودکار برنامه‌های غیرمجاز"}
-        </Button>
-      )}
+      <Button variant="danger" size="sm" className="mt-3 w-full" disabled={busy} onClick={closeAll}>
+        <XCircle className="size-4" />
+        {busy ? "در حال انجام…" : kind === "device" ? "خاموش/قطع خودکار بلوتوث، ADB، فلش و کابل" : "بستن خودکار برنامه‌های غیرمجاز"}
+      </Button>
       {note && <p className="mt-2 text-xs text-danger">{note}</p>}
     </div>
   );

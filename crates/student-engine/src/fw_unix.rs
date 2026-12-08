@@ -34,12 +34,17 @@ fn feed(cmd: &str, args: &[&str], input: &str) -> Result<String, String> {
 // ------------------------------------------------------------------- Linux (nftables)
 
 #[cfg(not(target_os = "macos"))]
-fn nft_script(r: &Rules) -> String {
+fn nft_script(r: &Rules, with_conntrack: bool) -> String {
     let elems = |it: Vec<String>| if it.is_empty() { String::new() } else { format!("elements = {{ {} }}", it.join(", ")) };
     let a4: Vec<String> = r.allow.iter().filter(|n| n.ip.is_ipv4()).map(Net::text).collect();
     let a6: Vec<String> = r.allow.iter().filter(|n| n.ip.is_ipv6()).map(Net::text).collect();
     let d4: Vec<String> = r.dns.iter().filter(|d| d.is_ipv4()).map(|d| d.to_string()).collect();
     let d6: Vec<String> = r.dns.iter().filter(|d| d.is_ipv6()).map(|d| d.to_string()).collect();
+    let ct_rule = if with_conntrack {
+        "             ct state established,related accept\n"
+    } else {
+        ""
+    };
     format!(
         "add table inet plcguard\n\
          delete table inet plcguard\n\
@@ -58,12 +63,12 @@ fn nft_script(r: &Rules) -> String {
              udp dport {{ 67, 68, 547 }} accept\n\
              ip daddr @dns4 meta l4proto {{ tcp, udp }} th dport 53 accept\n\
              ip6 daddr @dns6 meta l4proto {{ tcp, udp }} th dport 53 accept\n\
-             reject with icmpx type admin-prohibited\n\
+             drop\n\
            }}\n\
            chain plc_input {{\n\
              type filter hook input priority -200; policy accept;\n\
              iifname \"lo\" accept\n\
-             ct state established,related accept\n\
+{ct_rule}\
              ip saddr @allow4 accept\n\
              ip6 saddr @allow6 accept\n\
              udp sport {{ 67, 68, 547 }} accept\n\
@@ -120,7 +125,25 @@ impl Backend {
 
     #[cfg(not(target_os = "macos"))]
     fn apply(&self, rules: &Rules) -> Result<(), String> {
-        feed("nft", &["-f", "-"], &nft_script(rules)).map(|_| ())
+        // Best-effort load netfilter modules (helps on minimal Arch/custom kernels)
+        for m in ["nf_tables", "nf_conntrack", "nft_ct"] {
+            let _ = Command::new("modprobe")
+                .args(["-q", m])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        // Try stateful (with `ct state established,related accept`) first; if the kernel
+        // lacks `nft_ct`/`nf_conntrack` (e.g. unrebooted Arch kernel upgrade), fall back
+        // cleanly to the stateless ruleset which still permits all replies from @allow/@dns/DHCP.
+        match feed("nft", &["-f", "-"], &nft_script(rules, true)) {
+            Ok(_) => Ok(()),
+            Err(first_err) => {
+                feed("nft", &["-f", "-"], &nft_script(rules, false))
+                    .map(|_| ())
+                    .map_err(|fallback_err| format!("{first_err} | fallback: {fallback_err}"))
+            }
+        }
     }
 
     #[cfg(target_os = "macos")]

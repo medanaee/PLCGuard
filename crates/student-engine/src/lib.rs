@@ -569,7 +569,7 @@ impl StudentEngine {
             if k == "vm" || k == "all" {
                 merge(vpn::close_procs(&vm_list));
             }
-            if k == "bluetooth" || k == "device" {
+            if k == "bluetooth" {
                 let ex_dev = sh2.exempt_set("device");
                 let closed = devices::disable_bluetooth_only(&ex_dev);
                 for x in closed {
@@ -577,7 +577,7 @@ impl StudentEngine {
                         merged.killed.push(x);
                     }
                 }
-            } else if k == "all" {
+            } else if k == "device" || k == "all" {
                 let ex_dev = sh2.exempt_set("device");
                 let closed = devices::enforce_lockdown(&ex_dev);
                 for x in closed {

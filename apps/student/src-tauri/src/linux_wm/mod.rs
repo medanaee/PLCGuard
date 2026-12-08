@@ -227,7 +227,9 @@ pub fn prepare_and_maybe_restart_before_ui() -> bool {
 
     // After installing/activating a fresh extension/script, replace this process in-place via exec()
     // so the new GUI starts after the extension is loaded, with ZERO possibility of spawning a clone.
-    if !already_restarted {
+    // Note: Hyprland/Sway live IPC rules take effect immediately without restarting the process.
+    let needs_exec_restart = !matches!(ctx.desktop_env, DesktopEnv::Hyprland | DesktopEnv::Sway);
+    if !already_restarted && needs_exec_restart {
         if let Ok(exe) = std::env::current_exe() {
             use std::os::unix::process::CommandExt;
             let mut cmd = std::process::Command::new(&exe);
