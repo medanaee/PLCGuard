@@ -336,10 +336,20 @@ pub async fn bypass_loop(sh: Arc<Shared>) {
 pub async fn vm_loop(sh: Arc<Shared>) {
     let mut reported: HashMap<String, Instant> = HashMap::new();
     let mut prev: HashSet<String> = HashSet::new();
+    let mut last_gen = sh.recheck_gen.load(Ordering::SeqCst);
     loop {
-        sleep(Duration::from_secs(4)).await;
+        tokio::select! {
+            _ = sleep(Duration::from_secs(4)) => {}
+            _ = sh.recheck_notify.notified() => {}
+        }
         if !sh.ever_accepted.load(Ordering::SeqCst) || sh.final_sent.load(Ordering::SeqCst) {
             continue;
+        }
+        let g = sh.recheck_gen.load(Ordering::SeqCst);
+        if g != last_gen {
+            last_gen = g;
+            prev.clear();
+            reported.clear();
         }
         let list: Vec<String> = sh
             .spec

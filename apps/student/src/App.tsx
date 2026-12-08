@@ -30,6 +30,7 @@ function Banner({
   onClosed,
   onReport,
   reportedItems,
+  rejectedItems,
 }: {
   items: string[];
   title: string;
@@ -38,6 +39,7 @@ function Banner({
   onClosed?: () => void;
   onReport?: (category: "vpn" | "ai" | "vm" | "device", item: string) => Promise<void> | void;
   reportedItems?: [string, string][];
+  rejectedItems?: [string, string, number][];
 }) {
   const [busy, setBusy] = useState(false);
   const [reportingItem, setReportingItem] = useState<string | null>(null);
@@ -45,16 +47,25 @@ function Banner({
   if (items.length === 0) return null;
 
   const isReported = (item: string) => (reportedItems ?? []).some(([c, it]) => c === kind && it === item);
+  const isRejected = (item: string) => (rejectedItems ?? []).some(([c, it]) => c === kind && it === item);
+  const hasBluetooth = kind === "device" && items.some((i) => i.startsWith("بلوتوث"));
+  const hasCableOrUsb = kind === "device" && items.some((i) => !i.startsWith("بلوتوث"));
+  const showManualCloseBtn = kind !== "device" || hasBluetooth;
 
   const closeAll = async () => {
     setBusy(true);
     setNote(null);
     try {
-      const res = await invoke<CloseResult>("close_unauthorized", { kind });
+      const targetKind = kind === "device" ? "bluetooth" : kind;
+      const res = await invoke<CloseResult>("close_unauthorized", { kind: targetKind });
       if (res.failed.length > 0) {
         setNote(`بستن بعضی موارد نیاز به دسترسی مدیر یا بستن دستی دارد: ${res.failed.join("، ")}`);
       } else if (res.killed.length === 0 && !res.proxy_disabled) {
-        setNote("برخی موارد (مثل آداپتور تونل، کابل USB یا سرویس پس‌زمینه) باید دستی قطع شوند.");
+        setNote(
+          kind === "device"
+            ? "خاموش کردن بلوتوث انجام نشد؛ لطفاً بلوتوث را دستی خاموش کنید."
+            : "برخی موارد (مثل آداپتور تونل یا سرویس پس‌زمینه) باید دستی قطع شوند."
+        );
       }
       onClosed?.();
     } catch (e) {
@@ -79,11 +90,19 @@ function Banner({
     <div className="rounded-lg border-2 border-danger bg-danger/10 p-5 text-center">
       <ShieldAlert className="mx-auto mb-2 size-12 text-danger" />
       <h2 className="text-xl font-bold text-danger">{title}</h2>
-      <p className="mt-2 text-base font-semibold">همین حالا آن را کاملاً ببندید / قطع کنید</p>
+      <p className="mt-2 text-base font-semibold">
+        {hasCableOrUsb && !hasBluetooth ? "کابل گوشی یا فلش USB را همین حالا به‌صورت فیزیکی جدا کنید" : "همین حالا آن را کاملاً ببندید / قطع کنید"}
+      </p>
       <p className="mt-1 text-xs text-muted-foreground">{body}</p>
+      {hasCableOrUsb && (
+        <p className="mt-1.5 rounded bg-danger/15 px-2.5 py-1 text-[11px] font-medium text-danger">
+          انتقال داده از طریق کابل/فلش به‌صورت خودکار مسدود می‌شود، اما تا زمانی که آن را به‌صورت فیزیکی از لپ‌تاپ نکشید، هشدار و تخلف باقی می‌ماند.
+        </p>
+      )}
       <ul className="num mt-3 space-y-1.5 text-start text-xs" dir="rtl">
         {items.map((i) => {
           const already = isReported(i);
+          const rejected = isRejected(i);
           return (
             <li key={i} className="flex flex-wrap items-center justify-between gap-2 rounded bg-danger/10 px-2.5 py-1.5">
               <span className="min-w-0 flex-1 break-all">{i}</span>
@@ -91,21 +110,29 @@ function Banner({
                 <Button
                   size="sm"
                   variant="outline"
-                  className="h-6 px-2 text-[11px]"
-                  disabled={already || reportingItem === i}
+                  className={cn("h-6 px-2 text-[11px]", rejected && "border-danger/60 text-danger")}
+                  disabled={already || rejected || reportingItem === i}
                   onClick={() => handleReport(i)}
                 >
-                  {already ? "گزارش شد — منتظر TA" : reportingItem === i ? "در حال ارسال…" : "گزارش اشتباه برنامه"}
+                  {rejected
+                    ? "رد شد توسط TA"
+                    : already
+                      ? "گزارش شد — منتظر TA"
+                      : reportingItem === i
+                        ? "در حال ارسال…"
+                        : "گزارش اشتباه برنامه"}
                 </Button>
               )}
             </li>
           );
         })}
       </ul>
-      <Button variant="danger" size="sm" className="mt-3 w-full" disabled={busy} onClick={closeAll}>
-        <XCircle className="size-4" />
-        {busy ? "در حال بستن…" : kind === "device" ? "خاموش/مسدودسازی خودکار بلوتوث و دستگاه‌ها" : "بستن خودکار برنامه‌های غیرمجاز"}
-      </Button>
+      {showManualCloseBtn && (
+        <Button variant="danger" size="sm" className="mt-3 w-full" disabled={busy} onClick={closeAll}>
+          <XCircle className="size-4" />
+          {busy ? "در حال انجام…" : kind === "device" ? "خاموش کردن خودکار بلوتوث" : "بستن خودکار برنامه‌های غیرمجاز"}
+        </Button>
+      )}
       {note && <p className="mt-2 text-xs text-danger">{note}</p>}
     </div>
   );
@@ -141,6 +168,7 @@ function Notices({
   onClosed,
   onReport,
   reportedItems,
+  rejectedItems,
 }: {
   vpn: string[];
   ai: string[];
@@ -149,13 +177,14 @@ function Notices({
   onClosed?: () => void;
   onReport?: (category: "vpn" | "ai" | "vm" | "device", item: string) => Promise<void> | void;
   reportedItems?: [string, string][];
+  rejectedItems?: [string, string, number][];
 }) {
   return (
     <>
-      <Banner items={vpn} title="VPN یا پروکسی روشن است" body={VPN_BODY} kind="vpn" onClosed={onClosed} onReport={onReport} reportedItems={reportedItems} />
-      <Banner items={ai} title="نرم‌افزار agentic باز است" body={AI_BODY} kind="ai" onClosed={onClosed} onReport={onReport} reportedItems={reportedItems} />
-      <Banner items={vm} title="نرم‌افزار VM باز است" body={VM_BODY} kind="vm" onClosed={onClosed} onReport={onReport} reportedItems={reportedItems} />
-      <Banner items={devices ?? []} title="بلوتوث، فلش USB یا کابل گوشی فعال است" body={DEVICE_BODY} kind="device" onClosed={onClosed} onReport={onReport} reportedItems={reportedItems} />
+      <Banner items={vpn} title="VPN یا پروکسی روشن است" body={VPN_BODY} kind="vpn" onClosed={onClosed} onReport={onReport} reportedItems={reportedItems} rejectedItems={rejectedItems} />
+      <Banner items={ai} title="نرم‌افزار agentic باز است" body={AI_BODY} kind="ai" onClosed={onClosed} onReport={onReport} reportedItems={reportedItems} rejectedItems={rejectedItems} />
+      <Banner items={vm} title="نرم‌افزار VM باز است" body={VM_BODY} kind="vm" onClosed={onClosed} onReport={onReport} reportedItems={reportedItems} rejectedItems={rejectedItems} />
+      <Banner items={devices ?? []} title="بلوتوث، فلش USB یا کابل گوشی فعال است" body={DEVICE_BODY} kind="device" onClosed={onClosed} onReport={onReport} reportedItems={reportedItems} rejectedItems={rejectedItems} />
     </>
   );
 }
@@ -941,6 +970,7 @@ function Status({ s }: { s: UiState }) {
         vm={s.vm ?? []}
         devices={s.devices ?? []}
         reportedItems={s.reported_items ?? []}
+        rejectedItems={s.rejected_items ?? []}
         onReport={async (category, item) => {
           await invoke("report_false_positive", { category, item, note: null });
         }}

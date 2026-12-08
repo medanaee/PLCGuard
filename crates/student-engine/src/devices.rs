@@ -1,13 +1,17 @@
 //! Detection and blocking of local file-transfer channels during an exam:
 //! - Bluetooth (must be completely OFF; also blocks OBEX/file-transfer helpers)
 //! - USB Mass Storage (flash drives, external disks)
-//! - Phone USB Cable (MTP, PTP, ADB)
+//! - Phone USB Cable (MTP, PTP, ADB, RNDIS)
 //! - LAN P2P file-transfer apps (LocalSend, KDE Connect, Warpinator)
 //!
-//! All temporary OS-level blocks (e.g. rfkill on Linux, disabled WPD/USBSTOR devices on Windows)
-//! are tracked and cleanly restored when the exam pauses, ends, or the app exits.
+//! Crucial invariant: disabling a USB flash drive or phone cable blocks data transfer
+//! immediately, while keeping the warning & violation ACTIVE until the student
+//! physically unplugs the cable/flash drive.
+//!
+//! All temporary OS-level blocks (rfkill, disabled WPD/USBSTOR devices, Linux USB
+//! `authorized=0`) are tracked and cleanly restored when the exam pauses, ends, or exits.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
 use sysinfo::{ProcessesToUpdate, System};
 
@@ -32,16 +36,25 @@ pub const TRANSFER_PROCS: &[&str] = &[
 #[allow(dead_code)]
 struct LockdownState {
     blocked_bluetooth_linux: bool,
-    disabled_win_pnp_ids: HashSet<String>,
-    disabled_linux_usb_paths: HashSet<String>,
+    /// Currently plugged-in Windows PnP devices we disabled: `InstanceId -> label`.
+    disabled_win_pnp: HashMap<String, String>,
+    /// All Windows PnP `InstanceId`s disabled during this exam (re-enabled on release).
+    all_disabled_win_pnp_ids: HashSet<String>,
+    /// Currently plugged-in Linux USB device dirs we de-authorized: `/sys/bus/usb/devices/<dev> -> label`.
+    disabled_linux_usb: HashMap<String, String>,
 }
 
 static LOCKDOWN: LazyLock<Mutex<LockdownState>> = LazyLock::new(|| Mutex::new(LockdownState::default()));
 
+/// Returns true if a detected device finding is a Bluetooth radio warning.
+pub fn is_bluetooth_label(label: &str) -> bool {
+    label.starts_with("بلوتوث")
+}
+
 /// Detects all active local transfer threats right now:
 /// - Bluetooth radio ON
-/// - Removable USB storage (flash drives / external disks)
-/// - Connected phone via USB (MTP / PTP / ADB)
+/// - Removable USB storage (flash drives / external disks) — including disabled ones still physically plugged in
+/// - Connected phone via USB (MTP / PTP / ADB / RNDIS) — including disabled ones still physically plugged in
 /// - Running transfer helper processes (fsquirt, obexd, adb, localsend, kdeconnect, etc.)
 ///
 /// Each returned string is specific and deterministic so a TA can grant a narrow per-item
@@ -90,9 +103,30 @@ pub fn detect_devices() -> Vec<String> {
     found
 }
 
-/// Actively closes/blocks Bluetooth, USB storage mounts, phone MTP/ADB, and transfer apps.
-/// Safe to call both from the student's "بستن خودکار" button and periodically while exam is running.
-pub fn enforce_lockdown(exempt_items: &HashSet<String>) -> Vec<String> {
+/// Turns OFF Bluetooth ONLY (used by the manual "خاموش کردن خودکار بلوتوث" button).
+pub fn disable_bluetooth_only(exempt_items: &HashSet<String>) -> Vec<String> {
+    let bt_exempt = exempt_items.iter().any(|e| is_bluetooth_label(e));
+    if bt_exempt {
+        return vec![];
+    }
+    #[cfg(windows)]
+    {
+        enforce_windows_bluetooth_off()
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        enforce_linux_bluetooth_off()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        vec![]
+    }
+}
+
+/// Automatically blocks USB flash drives, phone cables (MTP/PTP/ADB/RNDIS), and transfer helper processes
+/// WITHOUT touching Bluetooth. Data transfer is blocked immediately, while the warning remains active
+/// until the student physically unplugs the cable/flash drive.
+pub fn enforce_usb_phone_lockdown(exempt_items: &HashSet<String>) -> Vec<String> {
     let mut closed = Vec::new();
 
     // 1. Kill unauthorized transfer processes (unless explicitly exempted)
@@ -117,11 +151,11 @@ pub fn enforce_lockdown(exempt_items: &HashSet<String>) -> Vec<String> {
 
     #[cfg(windows)]
     {
-        closed.extend(enforce_windows_lockdown(exempt_items));
+        closed.extend(enforce_windows_usb_phone_lockdown(exempt_items));
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        closed.extend(enforce_linux_lockdown(exempt_items));
+        closed.extend(enforce_linux_usb_phone_lockdown(exempt_items));
     }
     #[cfg(target_os = "macos")]
     {
@@ -129,6 +163,61 @@ pub fn enforce_lockdown(exempt_items: &HashSet<String>) -> Vec<String> {
     }
 
     closed
+}
+
+/// Actively closes/blocks Bluetooth, USB storage mounts, phone MTP/ADB, and transfer apps.
+pub fn enforce_lockdown(exempt_items: &HashSet<String>) -> Vec<String> {
+    let mut closed = disable_bluetooth_only(exempt_items);
+    closed.extend(enforce_usb_phone_lockdown(exempt_items));
+    closed
+}
+
+/// Re-enables a specific device if a TA explicitly granted an exemption for that exact item.
+pub fn release_item(label: &str) {
+    let mut st = LOCKDOWN.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if is_bluetooth_label(label) && st.blocked_bluetooth_linux {
+            let _ = std::process::Command::new("rfkill")
+                .args(["unblock", "bluetooth"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            st.blocked_bluetooth_linux = false;
+        }
+        let matching: Vec<String> = st
+            .disabled_linux_usb
+            .iter()
+            .filter(|(_, v)| v.as_str() == label)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for dev_dir in matching {
+            st.disabled_linux_usb.remove(&dev_dir);
+            let _ = std::fs::write(std::path::Path::new(&dev_dir).join("authorized"), "1");
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const NO_WIN: u32 = 0x0800_0000;
+        let matching: Vec<String> = st
+            .disabled_win_pnp
+            .iter()
+            .filter(|(_, v)| v.as_str() == label)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for id in matching {
+            st.disabled_win_pnp.remove(&id);
+            st.all_disabled_win_pnp_ids.remove(&id);
+            let _ = std::process::Command::new("pnputil")
+                .args(["/enable-device", &id])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .creation_flags(NO_WIN)
+                .status();
+        }
+    }
+    let _ = (&mut st, label);
 }
 
 /// Restores any temporary OS-level device blocks (rfkill / disabled PnP devices / Linux USB authorization)
@@ -146,8 +235,11 @@ pub fn release_lockdown() {
                 .status();
             st.blocked_bluetooth_linux = false;
         }
-        for path in st.disabled_linux_usb_paths.drain() {
-            let _ = std::fs::write(&path, "1");
+        for (dev_dir, _) in st.disabled_linux_usb.drain() {
+            let auth_path = std::path::Path::new(&dev_dir).join("authorized");
+            if auth_path.exists() {
+                let _ = std::fs::write(&auth_path, "1");
+            }
         }
     }
 
@@ -155,7 +247,8 @@ pub fn release_lockdown() {
     {
         use std::os::windows::process::CommandExt;
         const NO_WIN: u32 = 0x0800_0000;
-        for id in st.disabled_win_pnp_ids.drain() {
+        st.disabled_win_pnp.clear();
+        for id in st.all_disabled_win_pnp_ids.drain() {
             let _ = std::process::Command::new("pnputil")
                 .args(["/enable-device", &id])
                 .stdout(std::process::Stdio::null())
@@ -176,7 +269,7 @@ pub fn release_lockdown() {
 /// - `08` = USB Mass Storage (flash drives, external disks)
 /// - `06` = Still Image / PTP (phone camera/file transfer)
 /// - `ff` + `42` + `01` = Android ADB
-/// - `02` + `02`/`06` or `e0` + `01` + `03` = USB RNDIS / CDC Ethernet (phone USB tethering)
+/// - `e0` + `01` + `03` = USB RNDIS / CDC Ethernet (phone USB tethering)
 pub fn classify_usb_interface(class_hex: &str, subclass_hex: &str, proto_hex: &str) -> Option<&'static str> {
     let c = class_hex.trim().to_lowercase();
     let sc = subclass_hex.trim().to_lowercase();
@@ -187,6 +280,16 @@ pub fn classify_usb_interface(class_hex: &str, subclass_hex: &str, proto_hex: &s
         ("ff", "42", "01") => Some("کابل گوشی (Android ADB)"),
         ("e0", "01", "03") => Some("کابل گوشی (USB Tethering / RNDIS)"),
         _ => None,
+    }
+}
+
+/// Formats a consistent Windows PnP device label from its class/type and friendly name.
+pub fn format_win_device_label(is_usbstor: bool, friendly_name: &str) -> String {
+    let name = friendly_name.trim();
+    if is_usbstor {
+        format!("حافظه جانبی / فلش USB متصل است: {}", if name.is_empty() { "USB Storage" } else { name })
+    } else {
+        format!("گوشی / دستگاه انتقال فایل متصل است: {}", if name.is_empty() { "Phone" } else { name })
     }
 }
 
@@ -219,8 +322,9 @@ fn run_ps(script: &str) -> String {
 fn detect_windows_devices() -> Vec<String> {
     // Single lightweight PowerShell query checking:
     // 1) Bluetooth radio ON (via WinRT Radio API)
-    // 2) Removable USB drives (DriveType=2)
-    // 3) Connected Phone / WPD / Android USB devices (PNPClass WPD / AndroidUsbDeviceClass)
+    // 2) Physically PRESENT USBSTOR / WPD / AndroidUsbDeviceClass devices (regardless of whether
+    //    we disabled them via pnputil — they remain Present until physically unplugged!).
+    // 3) Removable logical disks (DriveType=2) as fallback.
     let script = r#"
 $ErrorActionPreference='SilentlyContinue'
 try {
@@ -234,39 +338,55 @@ try {
     if ($r.Kind -eq 'Bluetooth' -and $r.State -eq 'On') { Write-Output "BT|$($r.Name)" }
   }
 } catch {}
-Get-CimInstance Win32_LogicalDisk -Filter "DriveType=2" | ForEach-Object {
-  $lbl = if ($_.VolumeName) { " ($($_.VolumeName))" } else { "" }
-  Write-Output "USB|$($_.DeviceID)$lbl"
-}
-Get-PnpDevice -Status OK | Where-Object { $_.Class -eq 'WPD' -or $_.Class -eq 'AndroidUsbDeviceClass' } | ForEach-Object {
-  Write-Output "PHONE|$($_.FriendlyName)|$($_.InstanceId)"
+Get-PnpDevice -PresentOnly | Where-Object {
+  ($_.InstanceId -like 'USBSTOR\*') -or $_.Class -eq 'WPD' -or $_.Class -eq 'AndroidUsbDeviceClass'
+} | ForEach-Object {
+  $id = $_.InstanceId
+  if ($id -like 'USBSTOR\*') {
+    Write-Output "USBSTOR|$($_.FriendlyName)|$id"
+  } elseif (-not ($id -like 'SWD\WPDBUSENUM\_??_USBSTOR#*')) {
+    Write-Output "PHONE|$($_.FriendlyName)|$id"
+  }
 }
 "#;
     let out = run_ps(script);
     let mut items = Vec::new();
+    let mut present_ids = HashSet::new();
     for line in out.lines().map(str::trim).filter(|l| !l.is_empty()) {
         if let Some(name) = line.strip_prefix("BT|") {
             items.push(format!("بلوتوث روشن است ({})", name.trim()));
-        } else if let Some(drv) = line.strip_prefix("USB|") {
-            items.push(format!("حافظه جانبی / فلش USB متصل است: {}", drv.trim()));
+        } else if let Some(rest) = line.strip_prefix("USBSTOR|") {
+            let mut parts = rest.splitn(2, '|');
+            let name = parts.next().unwrap_or("USB Storage");
+            let inst_id = parts.next().unwrap_or("").trim();
+            if !inst_id.is_empty() {
+                present_ids.insert(inst_id.to_string());
+            }
+            items.push(format_win_device_label(true, name));
         } else if let Some(rest) = line.strip_prefix("PHONE|") {
-            let name = rest.split('|').next().unwrap_or("Phone").trim();
-            items.push(format!("گوشی / دستگاه انتقال فایل متصل است: {name}"));
+            let mut parts = rest.splitn(2, '|');
+            let name = parts.next().unwrap_or("Phone");
+            let inst_id = parts.next().unwrap_or("").trim();
+            if !inst_id.is_empty() {
+                present_ids.insert(inst_id.to_string());
+            }
+            items.push(format_win_device_label(false, name));
         }
     }
+
+    // Prune any previously disabled device that has now been physically unplugged.
+    let mut st = LOCKDOWN.lock().unwrap_or_else(|e| e.into_inner());
+    st.disabled_win_pnp.retain(|id, _| present_ids.contains(id));
+    for label in st.disabled_win_pnp.values() {
+        items.push(label.clone());
+    }
+
     items
 }
 
 #[cfg(windows)]
-fn enforce_windows_lockdown(exempt_items: &HashSet<String>) -> Vec<String> {
-    use std::os::windows::process::CommandExt;
-    const NO_WIN: u32 = 0x0800_0000;
-    let mut actions = Vec::new();
-
-    // 1. Turn OFF Bluetooth radio if not exempted
-    let bt_exempt = exempt_items.iter().any(|e| e.starts_with("بلوتوث روشن است"));
-    if !bt_exempt {
-        let bt_off = r#"
+fn enforce_windows_bluetooth_off() -> Vec<String> {
+    let bt_off = r#"
 $ErrorActionPreference='SilentlyContinue'
 try {
   Add-Type -AssemblyName System.Runtime.WindowsRuntime | Out-Null
@@ -285,18 +405,32 @@ try {
   }
 } catch {}
 "#;
-        if run_ps(bt_off).contains("BT_OFF") {
-            actions.push("بلوتوث خاموش شد".into());
-        }
+    if run_ps(bt_off).contains("BT_OFF") {
+        vec!["بلوتوث خاموش شد".into()]
+    } else {
+        vec![]
     }
+}
 
-    // 2. Disable connected WPD (phone MTP/PTP) & USBSTOR devices (strictly excluding internal disks)
+#[cfg(windows)]
+fn enforce_windows_usb_phone_lockdown(exempt_items: &HashSet<String>) -> Vec<String> {
+    use std::os::windows::process::CommandExt;
+    const NO_WIN: u32 = 0x0800_0000;
+    let mut actions = Vec::new();
+
+    // Disable only currently ENABLED (Status=OK) WPD / AndroidUsbDeviceClass / USBSTOR devices
+    // so we don't re-run pnputil on devices that are already disabled and waiting to be unplugged.
     let list_ps = r#"
 $ErrorActionPreference='SilentlyContinue'
-Get-PnpDevice -Status OK | Where-Object {
-  $_.Class -eq 'WPD' -or $_.Class -eq 'AndroidUsbDeviceClass' -or ($_.InstanceId -like 'USBSTOR\*')
+Get-PnpDevice -PresentOnly -Status OK | Where-Object {
+  ($_.InstanceId -like 'USBSTOR\*') -or $_.Class -eq 'WPD' -or $_.Class -eq 'AndroidUsbDeviceClass'
 } | ForEach-Object {
-  Write-Output "$($_.Class)|$($_.FriendlyName)|$($_.InstanceId)"
+  $id = $_.InstanceId
+  if ($id -like 'USBSTOR\*') {
+    Write-Output "USBSTOR|$($_.FriendlyName)|$id"
+  } elseif (-not ($id -like 'SWD\WPDBUSENUM\_??_USBSTOR#*')) {
+    Write-Output "PHONE|$($_.FriendlyName)|$id"
+  }
 }
 "#;
     let out = run_ps(list_ps);
@@ -304,9 +438,10 @@ Get-PnpDevice -Status OK | Where-Object {
     for line in out.lines().map(str::trim).filter(|l| !l.is_empty()) {
         let parts: Vec<&str> = line.splitn(3, '|').collect();
         if parts.len() == 3 {
-            let (cls, name, inst_id) = (parts[0], parts[1].trim(), parts[2].trim());
-            let phone_label = format!("گوشی / دستگاه انتقال فایل متصل است: {name}");
-            if exempt_items.contains(&phone_label) {
+            let is_usbstor = parts[0] == "USBSTOR";
+            let (name, inst_id) = (parts[1].trim(), parts[2].trim());
+            let label = format_win_device_label(is_usbstor, name);
+            if exempt_items.contains(&label) {
                 continue;
             }
             if !inst_id.is_empty() {
@@ -318,8 +453,9 @@ Get-PnpDevice -Status OK | Where-Object {
                     .status()
                     .map_or(false, |s| s.success());
                 if ok {
-                    st.disabled_win_pnp_ids.insert(inst_id.to_string());
-                    actions.push(format!("{cls}: {name}"));
+                    st.disabled_win_pnp.insert(inst_id.to_string(), label);
+                    st.all_disabled_win_pnp_ids.insert(inst_id.to_string());
+                    actions.push(format!("{}: {name}", parts[0]));
                 }
             }
         }
@@ -355,7 +491,17 @@ fn detect_linux_devices() -> Vec<String> {
         }
     }
 
-    // 2. USB Mass Storage, Phone MTP/PTP, Android ADB, USB RNDIS via /sys/bus/usb/devices
+    // 2. Keep reporting any USB flash/phone we de-authorized as long as its sysfs device
+    //    directory STILL exists (i.e. student has NOT physically unplugged the cable/flash!).
+    {
+        let mut st = LOCKDOWN.lock().unwrap_or_else(|e| e.into_inner());
+        st.disabled_linux_usb.retain(|dev_dir, _| std::path::Path::new(dev_dir).exists());
+        for label in st.disabled_linux_usb.values() {
+            items.push(label.clone());
+        }
+    }
+
+    // 3. Active USB Mass Storage, Phone MTP/PTP, Android ADB, USB RNDIS via /sys/bus/usb/devices
     if let Ok(entries) = std::fs::read_dir("/sys/bus/usb/devices") {
         for e in entries.flatten() {
             let p = e.path();
@@ -370,13 +516,6 @@ fn detect_linux_devices() -> Vec<String> {
             if let Some(kind_fa) = classify_usb_interface(&cls, &sub, &pro) {
                 let dev_name = fname.split(':').next().unwrap_or(&fname);
                 let dev_dir = std::path::Path::new("/sys/bus/usb/devices").join(dev_name);
-                // Ignore devices we already de-authorized (authorized == "0")
-                if std::fs::read_to_string(dev_dir.join("authorized"))
-                    .map(|s| s.trim() == "0")
-                    .unwrap_or(false)
-                {
-                    continue;
-                }
                 let prod = std::fs::read_to_string(dev_dir.join("product"))
                     .unwrap_or_default()
                     .trim()
@@ -399,7 +538,7 @@ fn detect_linux_devices() -> Vec<String> {
         }
     }
 
-    // 3. GVFS MTP/PTP phone mounts (/run/user/*/gvfs/mtp:*)
+    // 4. GVFS MTP/PTP phone mounts (/run/user/*/gvfs/mtp:*)
     if let Ok(users) = std::fs::read_dir("/run/user") {
         for u in users.flatten() {
             let gvfs = u.path().join("gvfs");
@@ -418,31 +557,33 @@ fn detect_linux_devices() -> Vec<String> {
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn enforce_linux_lockdown(exempt_items: &HashSet<String>) -> Vec<String> {
+fn enforce_linux_bluetooth_off() -> Vec<String> {
+    let mut actions = Vec::new();
+    let mut st = LOCKDOWN.lock().unwrap_or_else(|e| e.into_inner());
+    let ok = std::process::Command::new("rfkill")
+        .args(["block", "bluetooth"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_or(false, |s| s.success());
+    if ok {
+        st.blocked_bluetooth_linux = true;
+        actions.push("بلوتوث خاموش شد (rfkill)".into());
+    }
+    let _ = std::process::Command::new("bluetoothctl")
+        .args(["power", "off"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    actions
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn enforce_linux_usb_phone_lockdown(exempt_items: &HashSet<String>) -> Vec<String> {
     let mut actions = Vec::new();
     let mut st = LOCKDOWN.lock().unwrap_or_else(|e| e.into_inner());
 
-    // 1. Block Bluetooth radio via rfkill + bluetoothctl if not exempted
-    let bt_exempt = exempt_items.iter().any(|e| e.starts_with("بلوتوث روشن است"));
-    if !bt_exempt {
-        let ok = std::process::Command::new("rfkill")
-            .args(["block", "bluetooth"])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map_or(false, |s| s.success());
-        if ok {
-            st.blocked_bluetooth_linux = true;
-            actions.push("بلوتوث خاموش شد (rfkill)".into());
-        }
-        let _ = std::process::Command::new("bluetoothctl")
-            .args(["power", "off"])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-    }
-
-    // 2. Unmount GVFS MTP/PTP phone mounts
+    // 1. Unmount GVFS MTP/PTP phone mounts
     if let Ok(users) = std::fs::read_dir("/run/user") {
         for u in users.flatten() {
             let gvfs = u.path().join("gvfs");
@@ -463,7 +604,9 @@ fn enforce_linux_lockdown(exempt_items: &HashSet<String>) -> Vec<String> {
         }
     }
 
-    // 3. De-authorize connected USB Mass Storage / Phone MTP / ADB / RNDIS devices at kernel level
+    // 2. De-authorize connected USB Mass Storage / Phone MTP / ADB / RNDIS devices at kernel level.
+    //    Because we store `(dev_dir, label)` in `st.disabled_linux_usb`, `detect_linux_devices()`
+    //    continues reporting the device until `/sys/bus/usb/devices/<dev>` disappears (physically unplugged).
     if let Ok(entries) = std::fs::read_dir("/sys/bus/usb/devices") {
         for e in entries.flatten() {
             let p = e.path();
@@ -477,6 +620,10 @@ fn enforce_linux_lockdown(exempt_items: &HashSet<String>) -> Vec<String> {
             if let Some(kind_fa) = classify_usb_interface(&cls, &sub, &pro) {
                 let dev_name = fname.split(':').next().unwrap_or(&fname);
                 let dev_dir = std::path::Path::new("/sys/bus/usb/devices").join(dev_name);
+                let dev_dir_str = dev_dir.to_string_lossy().into_owned();
+                if st.disabled_linux_usb.contains_key(&dev_dir_str) {
+                    continue;
+                }
                 let prod = std::fs::read_to_string(dev_dir.join("product")).unwrap_or_default().trim().to_string();
                 let vid = std::fs::read_to_string(dev_dir.join("idVendor")).unwrap_or_default().trim().to_string();
                 let pid = std::fs::read_to_string(dev_dir.join("idProduct")).unwrap_or_default().trim().to_string();
@@ -487,7 +634,7 @@ fn enforce_linux_lockdown(exempt_items: &HashSet<String>) -> Vec<String> {
                 }
                 let auth_path = dev_dir.join("authorized");
                 if std::fs::write(&auth_path, "0").is_ok() {
-                    st.disabled_linux_usb_paths.insert(auth_path.to_string_lossy().into_owned());
+                    st.disabled_linux_usb.insert(dev_dir_str, label);
                     actions.push(format!("مسدودسازی {desc}"));
                 }
             }
@@ -543,5 +690,12 @@ mod tests {
         let filtered = filter_exempt(raw, &ex);
         assert_eq!(filtered.len(), 1);
         assert!(filtered[0].contains("SanDisk"));
+    }
+
+    #[test]
+    fn bluetooth_vs_usb_label_classification() {
+        assert!(is_bluetooth_label("بلوتوث روشن است (hci0)"));
+        assert!(!is_bluetooth_label(&format_win_device_label(true, "SanDisk Ultra")));
+        assert!(!is_bluetooth_label(&format_win_device_label(false, "Pixel 8")));
     }
 }

@@ -34,6 +34,7 @@ export interface UiState {
   devices: string[];
   exemptions: [string, string][];
   reported_items: [string, string][];
+  rejected_items?: [string, string, number][];
   files_visible: boolean;
   uploads_open: boolean;
   max_upload_mb: number;

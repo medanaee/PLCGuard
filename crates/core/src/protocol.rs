@@ -286,6 +286,14 @@ pub enum TaPayload {
         allow: bool,
         ts_ms: i64,
     },
+    /// Any TA: rejects/dismisses a student's false-positive report so the student sees it was rejected.
+    FpDismiss {
+        cmd_id: String,
+        student_id: String,
+        category: String,
+        item: String,
+        ts_ms: i64,
+    },
 }
 impl TaPayload {
     pub fn root_only(&self) -> bool {

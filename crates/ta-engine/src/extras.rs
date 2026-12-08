@@ -317,14 +317,18 @@ impl TaEngine {
         Ok(())
     }
 
-    /// Any TA: dismisses a student's false-positive report without granting an exemption.
+    /// Any TA: dismisses a student's false-positive report without granting an exemption,
+    /// notifying the student so their UI shows "رد شد" and unlocks re-reporting after a short cooldown.
     pub fn dismiss_fp_report(&self, student: &str, category: &str, item: &str) -> R<()> {
-        let _ = self.inn.exam().ok_or("آزمونی تنظیم نشده")?;
-        self.inn.synced_event(
-            student,
-            "fp_dismiss",
-            serde_json::json!({ "category": category, "item": item }),
-        );
+        let ex = self.inn.exam().ok_or("آزمونی تنظیم نشده")?;
+        let p = TaPayload::FpDismiss {
+            cmd_id: plcguard_core::crypto::Nonce12::random().to_hex(),
+            student_id: student.into(),
+            category: category.into(),
+            item: item.into(),
+            ts_ms: now_ms(),
+        };
+        self.publish(&ex, p);
         Ok(())
     }
 

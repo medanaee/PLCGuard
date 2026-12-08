@@ -991,14 +991,22 @@ async fn false_positive_report_exemption_and_revocation_e2e() {
     })
     .await;
 
-    // 4. Student 2 reports & TA dismisses without granting exemption
-    s2.report_false_positive("vpn", "آداپتور تونل/VPN فعال: utun3", "");
+    // 4. Student 2 reports & TA dismisses without granting exemption -> student is notified of rejection
+    let vpn_item = "آداپتور تونل/VPN فعال: utun3";
+    s2.report_false_positive("vpn", vpn_item, "");
     wait_for("s2 fp report arrives", || {
         central.snapshot().fp_reports.iter().any(|r| r.student_id == "810101235" && r.category == "vpn")
+            && s2.state().reported_items.iter().any(|(c, i)| c == "vpn" && i == vpn_item)
     })
     .await;
-    central.dismiss_fp_report("810101235", "vpn", "آداپتور تونل/VPN فعال: utun3").unwrap();
-    wait_for("s2 fp report dismissed", || central.snapshot().fp_reports.is_empty()).await;
+    central.dismiss_fp_report("810101235", "vpn", vpn_item).unwrap();
+    wait_for("s2 sees rejection and reported_items clears", || {
+        let st2 = s2.state();
+        central.snapshot().fp_reports.is_empty()
+            && !st2.reported_items.iter().any(|(c, i)| c == "vpn" && i == vpn_item)
+            && st2.rejected_items.iter().any(|(c, i, _)| c == "vpn" && i == vpn_item)
+    })
+    .await;
     assert!(s2.state().exemptions.is_empty());
 
     // 5. Reset exam clears all exemptions (strictly scoped to one exam)

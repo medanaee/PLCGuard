@@ -781,6 +781,16 @@ impl Inner {
                     false
                 }
             }
+            TaPayload::FpDismiss { cmd_id, student_id, category, item, .. } => {
+                if self.seen_cmds.lock().unwrap_or_else(|e| e.into_inner()).insert(cmd_id) {
+                    let key = format!("{student_id}|{category}|{item}");
+                    self.fp_reports.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+                    self.synced_event(&student_id, "fp_dismiss", serde_json::json!({ "category": category, "item": item }));
+                    true
+                } else {
+                    false
+                }
+            }
             TaPayload::Signal { cmd_id, student_id, notify, blue_border, sound, .. } => {
                 if self.seen_cmds.lock().unwrap_or_else(|e| e.into_inner()).insert(cmd_id) {
                     let is_all = student_id.is_empty() || student_id == "*";

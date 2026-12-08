@@ -101,6 +101,8 @@ pub struct UiState {
     pub exemptions: Vec<(String, String)>,
     /// False-positive items already reported by the student and awaiting TA review.
     pub reported_items: Vec<(String, String)>,
+    /// False-positive items recently rejected by a TA: `(category, item, rejected_ts_ms)`.
+    pub rejected_items: Vec<(String, String, i64)>,
     /// File repository state (shared files only exposed when `files_visible` is true).
     pub files_visible: bool,
     pub uploads_open: bool,
@@ -157,6 +159,8 @@ struct Shared {
     fw_since: Mutex<Option<Instant>>,
     spec_notify: tokio::sync::Notify,
     stop_notify: tokio::sync::Notify,
+    recheck_notify: tokio::sync::Notify,
+    recheck_gen: AtomicU64,
     allowed: Arc<Mutex<monitor::AllowedIps>>,
     offline_active: AtomicBool,
     offline_log: Mutex<offline::Log>,
@@ -211,7 +215,7 @@ impl Shared {
             .collect()
     }
 
-    fn handle_auth(&self, a: Authored) {
+    fn handle_auth(self: &Arc<Self>, a: Authored) {
         let (Some(root), Some(exam)) = (*self.root.lock().unwrap_or_else(|e| e.into_inner()), self.exam_id.lock().unwrap_or_else(|e| e.into_inner()).clone()) else { return };
         let Ok((_author, p)) = a.open(&root, Some(&exam)) else { return };
         match p {
@@ -388,7 +392,39 @@ impl Shared {
                                 _ => {}
                             }
                             u.reported_items.retain(|(c, i)| !(c == &category && i == &item));
+                            u.rejected_items.retain(|(c, i, _)| !(c == &category && i == &item));
                         }
+                    });
+                    if allow && category == "device" {
+                        let it = item.clone();
+                        tokio::task::spawn_blocking(move || devices::release_item(&it));
+                    } else if !allow {
+                        // Exemption revoked: force immediate re-check across all detectors (VPN, AI, VM, Device)
+                        // so any still-active violation is caught and flagged right away.
+                        self.recheck_gen.fetch_add(1, Ordering::SeqCst);
+                        self.recheck_notify.notify_waiters();
+                    }
+                }
+            }
+            TaPayload::FpDismiss { cmd_id, student_id, category, item, ts_ms } => {
+                if student_id == self.cfg.student_id
+                    && (now_ms() - ts_ms).abs() < 24 * 3600 * 1000
+                    && self.seen_cmds.lock().unwrap_or_else(|e| e.into_inner()).insert(cmd_id)
+                {
+                    let rej_ts = now_ms();
+                    self.update_ui(|u| {
+                        u.reported_items.retain(|(c, i)| !(c == &category && i == &item));
+                        u.rejected_items.retain(|(c, i, _)| !(c == &category && i == &item));
+                        u.rejected_items.push((category.clone(), item.clone(), rej_ts));
+                    });
+                    let sh_timer = Arc::clone(self);
+                    let cat_c = category.clone();
+                    let item_c = item.clone();
+                    tokio::spawn(async move {
+                        sleep(Duration::from_secs(8)).await;
+                        sh_timer.update_ui(|u| {
+                            u.rejected_items.retain(|(c, i, t)| !(c == &cat_c && i == &item_c && *t == rej_ts));
+                        });
                     });
                 }
             }
@@ -458,6 +494,8 @@ impl StudentEngine {
             fw_since: Mutex::new(None),
             spec_notify: tokio::sync::Notify::new(),
             stop_notify: tokio::sync::Notify::new(),
+            recheck_notify: tokio::sync::Notify::new(),
+            recheck_gen: AtomicU64::new(0),
             allowed: Arc::new(Mutex::new(monitor::AllowedIps::default())),
             offline_active: AtomicBool::new(false),
             offline_log: Mutex::new(offline::Log::default()),
@@ -531,7 +569,15 @@ impl StudentEngine {
             if k == "vm" || k == "all" {
                 merge(vpn::close_procs(&vm_list));
             }
-            if k == "device" || k == "all" {
+            if k == "bluetooth" || k == "device" {
+                let ex_dev = sh2.exempt_set("device");
+                let closed = devices::disable_bluetooth_only(&ex_dev);
+                for x in closed {
+                    if !merged.killed.contains(&x) {
+                        merged.killed.push(x);
+                    }
+                }
+            } else if k == "all" {
                 let ex_dev = sh2.exempt_set("device");
                 let closed = devices::enforce_lockdown(&ex_dev);
                 for x in closed {
@@ -544,7 +590,7 @@ impl StudentEngine {
             let nv = (k == "vpn" || k == "all").then(|| devices::filter_exempt(vpn::detect(&vpn_list), &sh2.exempt_set("vpn")));
             let na = (k == "ai" || k == "all").then(|| devices::filter_exempt(vpn::detect_ai(&ai_list), &sh2.exempt_set("ai")));
             let nvm = (k == "vm" || k == "all").then(|| devices::filter_exempt(vpn::detect_vm(&vm_list), &sh2.exempt_set("vm")));
-            let ndev = (k == "device" || k == "all").then(|| devices::filter_exempt(devices::detect_devices(), &sh2.exempt_set("device")));
+            let ndev = (k == "bluetooth" || k == "device" || k == "all").then(|| devices::filter_exempt(devices::detect_devices(), &sh2.exempt_set("device")));
             (merged, nv, na, nvm, ndev)
         })
         .await
@@ -583,6 +629,7 @@ impl StudentEngine {
             true,
         );
         self.sh.update_ui(|u| {
+            u.rejected_items.retain(|(c, i, _)| !(c == &cat && i == &it));
             if !u.reported_items.iter().any(|(c, i)| c == &cat && i == &it) {
                 u.reported_items.push((cat, it));
             }
@@ -606,6 +653,7 @@ impl StudentEngine {
         self.sh.stopping.store(true, Ordering::SeqCst);
         self.sh.fw_wanted.store(false, Ordering::SeqCst);
         *self.sh.fw.lock().unwrap_or_else(|e| e.into_inner()) = None; // dropping removes the filters
+        devices::release_lockdown();
         let paused = *self.sh.phase.lock().unwrap_or_else(|e| e.into_inner()) == Phase::Paused;
         if !paused {
             self.sh.send(StudentMsg::AppClosing, true);
@@ -960,11 +1008,21 @@ async fn vpn_loop(sh: Arc<Shared>) {
     let mut prev: HashSet<String> = HashSet::new();
     let mut had_vpn = false;
     let mut cleared_since = false;
+    let mut last_gen = sh.recheck_gen.load(Ordering::SeqCst);
     loop {
-        sleep(Duration::from_secs(4)).await;
+        tokio::select! {
+            _ = sleep(Duration::from_secs(4)) => {}
+            _ = sh.recheck_notify.notified() => {}
+        }
         let live = sh.ever_accepted.load(Ordering::SeqCst) && !sh.final_sent.load(Ordering::SeqCst);
         if !live {
             continue;
+        }
+        let g = sh.recheck_gen.load(Ordering::SeqCst);
+        if g != last_gen {
+            last_gen = g;
+            prev.clear();
+            reported.clear();
         }
         let list: Vec<String> =
             sh.spec.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|s| s.vpn_procs.iter().map(|p| p.to_lowercase()).collect()).unwrap_or_else(|| default_vpn());
@@ -1009,10 +1067,20 @@ async fn vpn_loop(sh: Arc<Shared>) {
 async fn ai_loop(sh: Arc<Shared>) {
     let mut reported: HashMap<String, Instant> = HashMap::new();
     let mut prev: HashSet<String> = HashSet::new();
+    let mut last_gen = sh.recheck_gen.load(Ordering::SeqCst);
     loop {
-        sleep(Duration::from_secs(4)).await;
+        tokio::select! {
+            _ = sleep(Duration::from_secs(4)) => {}
+            _ = sh.recheck_notify.notified() => {}
+        }
         if !sh.ever_accepted.load(Ordering::SeqCst) || sh.final_sent.load(Ordering::SeqCst) {
             continue;
+        }
+        let g = sh.recheck_gen.load(Ordering::SeqCst);
+        if g != last_gen {
+            last_gen = g;
+            prev.clear();
+            reported.clear();
         }
         let list: Vec<String> = sh
             .spec
@@ -1044,23 +1112,41 @@ async fn ai_loop(sh: Arc<Shared>) {
 }
 
 /// Monitors Bluetooth (must be OFF), USB flash drives, phone USB cables (MTP/PTP/ADB),
-/// and local transfer apps. While the exam is Running, actively blocks/disables them and raises violations.
+/// and local transfer apps.
+/// - USB flash drives & phone cables are automatically blocked in the background without any manual button,
+///   while their warning & violation remain active until the student physically unplugs them.
+/// - Bluetooth is automatically turned OFF during Running exam (and also has a manual button).
 async fn device_loop(sh: Arc<Shared>) {
     let mut reported: HashMap<String, Instant> = HashMap::new();
     let mut prev: HashSet<String> = HashSet::new();
+    let mut last_gen = sh.recheck_gen.load(Ordering::SeqCst);
     loop {
-        sleep(Duration::from_secs(4)).await;
+        tokio::select! {
+            _ = sleep(Duration::from_secs(4)) => {}
+            _ = sh.recheck_notify.notified() => {}
+        }
         if !sh.ever_accepted.load(Ordering::SeqCst) || sh.final_sent.load(Ordering::SeqCst) {
             continue;
         }
+        let g = sh.recheck_gen.load(Ordering::SeqCst);
+        if g != last_gen {
+            last_gen = g;
+            prev.clear();
+            reported.clear();
+        }
         let ex_dev = sh.exempt_set("device");
-        let running = *sh.phase.lock().unwrap_or_else(|e| e.into_inner()) == Phase::Running;
+        let phase = sh.phase.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let running = phase == Phase::Running;
+        let pending = phase == Phase::Pending;
         let ex_for_block = ex_dev.clone();
         let raw = tokio::task::spawn_blocking(move || {
             let detected = devices::detect_devices();
             if running && !detected.is_empty() {
-                // Actively block Bluetooth / USB storage / phone MTP / transfer apps during exam
+                // Actively block Bluetooth + USB storage + phone MTP/ADB + transfer apps during exam
                 let _ = devices::enforce_lockdown(&ex_for_block);
+            } else if pending && detected.iter().any(|d| !devices::is_bluetooth_label(d)) {
+                // In waiting room too, auto-block USB/phone data transfer silently without a manual button
+                let _ = devices::enforce_usb_phone_lockdown(&ex_for_block);
             }
             detected
         })
