@@ -83,19 +83,24 @@ jobs:
         run: cargo test --locked --workspace --exclude plcguard-student --exclude plcguard-ta -- --test-threads=4
       - name: Build Student installers
         run: pnpm --filter @plcguard/student tauri build --target ${{ matrix.target }} -- --locked
+      - name: Stage Student installers
+        shell: bash
+        run: |
+          mkdir -p staged-bundles/student
+          find target/${{ matrix.target }}/release/bundle -type f \( -name '*.msi' -o -name '*.exe' -o -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' -o -name '*.dmg' \) -exec cp -v {} staged-bundles/student/ \;
+          rm -rf target/${{ matrix.target }}/release/bundle
       - name: Build TA installers
         run: pnpm --filter @plcguard/ta tauri build --target ${{ matrix.target }} -- --locked
+      - name: Stage TA installers
+        shell: bash
+        run: |
+          mkdir -p staged-bundles/ta
+          find target/${{ matrix.target }}/release/bundle -type f \( -name '*.msi' -o -name '*.exe' -o -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' -o -name '*.dmg' \) -exec cp -v {} staged-bundles/ta/ \;
       - name: Upload installers
         uses: actions/upload-artifact@v4
         with:
           name: plcguard-${{ matrix.platform }}
-          path: |
-            target/${{ matrix.target }}/release/bundle/**/*.msi
-            target/${{ matrix.target }}/release/bundle/**/*.exe
-            target/${{ matrix.target }}/release/bundle/**/*.deb
-            target/${{ matrix.target }}/release/bundle/**/*.rpm
-            target/${{ matrix.target }}/release/bundle/**/*.AppImage
-            target/${{ matrix.target }}/release/bundle/**/*.dmg
+          path: staged-bundles/**
           if-no-files-found: error
           retention-days: 1
 
