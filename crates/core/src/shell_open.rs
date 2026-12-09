@@ -166,10 +166,61 @@ fn spawn_in_desktop_session(prog: &str, args: &[&str]) -> Result<(), String> {
                     env_pairs.push(format!("DBUS_SESSION_BUS_ADDRESS=unix:path={bus}"));
                 }
             }
-            for k in ["DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY", "XDG_CURRENT_DESKTOP", "DESKTOP_SESSION"] {
+            for k in [
+                "DISPLAY",
+                "XAUTHORITY",
+                "WAYLAND_DISPLAY",
+                "XDG_CURRENT_DESKTOP",
+                "DESKTOP_SESSION",
+                "XDG_SESSION_TYPE",
+                "HYPRLAND_INSTANCE_SIGNATURE",
+                "SWAYSOCK",
+            ] {
                 if let Ok(v) = std::env::var(k) {
                     if !v.trim().is_empty() {
                         env_pairs.push(format!("{k}={v}"));
+                    }
+                }
+            }
+            // Auto-discover WAYLAND_DISPLAY when `sudo` stripped it (critical on Hyprland/KDE/GNOME Wayland).
+            if !env_pairs.iter().any(|e| e.starts_with("WAYLAND_DISPLAY=")) && Path::new(&runtime).is_dir() {
+                let mut wl_cand: Option<String> = None;
+                for name in ["wayland-1", "wayland-0"] {
+                    if Path::new(&format!("{runtime}/{name}")).exists() {
+                        wl_cand = Some(name.to_string());
+                        break;
+                    }
+                }
+                if wl_cand.is_none() {
+                    if let Ok(entries) = std::fs::read_dir(&runtime) {
+                        for e in entries.flatten() {
+                            let n = e.file_name().to_string_lossy().into_owned();
+                            if n.starts_with("wayland-") && !n.ends_with(".lock") {
+                                wl_cand = Some(n);
+                                break;
+                            }
+                        }
+                    }
+                }
+                if let Some(wl) = wl_cand {
+                    env_pairs.push(format!("WAYLAND_DISPLAY={wl}"));
+                    if !env_pairs.iter().any(|e| e.starts_with("XDG_SESSION_TYPE=")) {
+                        env_pairs.push("XDG_SESSION_TYPE=wayland".into());
+                    }
+                }
+            }
+            // Auto-discover HYPRLAND_INSTANCE_SIGNATURE from /run/user/<uid>/hypr/*
+            if !env_pairs.iter().any(|e| e.starts_with("HYPRLAND_INSTANCE_SIGNATURE=")) {
+                let hypr_dir = Path::new(&runtime).join("hypr");
+                if let Ok(entries) = std::fs::read_dir(&hypr_dir) {
+                    for e in entries.flatten() {
+                        if e.path().is_dir() {
+                            let sig = e.file_name().to_string_lossy().into_owned();
+                            if !sig.is_empty() {
+                                env_pairs.push(format!("HYPRLAND_INSTANCE_SIGNATURE={sig}"));
+                                break;
+                            }
+                        }
                     }
                 }
             }
