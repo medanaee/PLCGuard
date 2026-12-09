@@ -41,7 +41,10 @@ fn unmute_and_max_volume() {
         }
         #[cfg(all(unix, not(target_os = "macos")))]
         {
-            if let Ok(sudo_user) = std::env::var("SUDO_USER") {
+            let real_user = std::env::var("PLCGUARD_REAL_USER")
+                .or_else(|_| std::env::var("SUDO_USER"))
+                .ok();
+            if let Some(sudo_user) = real_user {
                 let u = sudo_user.trim();
                 if !u.is_empty() && u != "root" {
                     let uid = std::process::Command::new("id")
@@ -105,7 +108,10 @@ fn send_os_notification(body: &str) {
         }
         #[cfg(all(unix, not(target_os = "macos")))]
         {
-            if let Ok(sudo_user) = std::env::var("SUDO_USER") {
+            let real_user = std::env::var("PLCGUARD_REAL_USER")
+                .or_else(|_| std::env::var("SUDO_USER"))
+                .ok();
+            if let Some(sudo_user) = real_user {
                 let u = sudo_user.trim();
                 if !u.is_empty() && u != "root" {
                     let uid = std::process::Command::new("id")
@@ -209,10 +215,14 @@ fn sync_overlay(app: &AppHandle, payload: Option<OverlayPayload>) {
             return;
         }
         if let Some(w) = a.get_webview_window("overlay") {
-            let _ = w.set_always_on_top(true);
-            let _ = w.set_ignore_cursor_events(!OVERLAY_CLICKABLE.load(Ordering::SeqCst));
-            #[cfg(all(unix, not(target_os = "macos")))]
-            linux_force_overlay_top(&a, &w);
+            // Do NOT repeatedly resize/reposition/re-set background on an already-open overlay window:
+            // on Wayland (KDE/Hyprland), calling set_size/set_position/set_background_color on every
+            // state tick interrupts the WebKitGTK frame cycle and freezes/stacks frames!
+            #[cfg(not(all(unix, not(target_os = "macos"))))]
+            {
+                let _ = w.set_always_on_top(true);
+                let _ = w.set_ignore_cursor_events(!OVERLAY_CLICKABLE.load(Ordering::SeqCst));
+            }
             if let Some(code) = js {
                 let _ = w.eval(&code);
             }
@@ -728,9 +738,13 @@ async fn relaunch_elevated(app: AppHandle, st: State<'_, App>, password: Option<
         let exe_install = exe.clone();
         let pw_install = pw.clone();
         let mut base_env = linux_wm::preserved_session_env_for_sudo();
-        base_env.push("GDK_BACKEND=x11".to_string());
-        base_env.push("WEBKIT_DISABLE_DMABUF_RENDERER=1".to_string());
-        base_env.push("__NV_DISABLE_EXPLICIT_SYNC=1".to_string());
+        // Do NOT force `GDK_BACKEND=x11` or `WEBKIT_DISABLE_DMABUF_RENDERER=1` on Wayland (KDE/Hyprland):
+        // forcing XWayland + disabling DMA-BUF on WebKitGTK 2.46+ breaks transparent alpha buffer clearing
+        // and causes overlay frames to stack/freeze! Only apply NVIDIA-safe flags when an NVIDIA GPU is present.
+        if std::path::Path::new("/proc/driver/nvidia/version").exists() {
+            base_env.push("WEBKIT_DMABUF_RENDERER_FORCE_SHM=1".to_string());
+            base_env.push("__NV_DISABLE_EXPLICIT_SYNC=1".to_string());
+        }
         let env_for_install = base_env.clone();
 
         let _ = tauri::async_runtime::spawn_blocking(move || {
@@ -807,13 +821,17 @@ async fn relaunch_elevated(app: AppHandle, st: State<'_, App>, password: Option<
 fn main() {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        // Prevent WebKitGTK 4.1 DMA-BUF & NVIDIA Wayland explicit-sync black-background bugs
-        // on transparent overlay windows (even when launched directly via `sudo` or normal user).
-        if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
-            std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
-        }
-        if std::env::var_os("__NV_DISABLE_EXPLICIT_SYNC").is_none() {
-            std::env::set_var("__NV_DISABLE_EXPLICIT_SYNC", "1");
+        // IMPORTANT: Do NOT set `WEBKIT_DISABLE_DMABUF_RENDERER=1` globally!
+        // On WebKitGTK 2.46+ (Arch/KDE/Hyprland Wayland), disabling DMA-BUF breaks full-surface
+        // alpha clearing on transparent windows and causes frames to stack/ghost and freeze.
+        // Only enable NVIDIA-safe SHM/explicit-sync flags when an NVIDIA driver is loaded.
+        if std::path::Path::new("/proc/driver/nvidia/version").exists() {
+            if std::env::var_os("WEBKIT_DMABUF_RENDERER_FORCE_SHM").is_none() {
+                std::env::set_var("WEBKIT_DMABUF_RENDERER_FORCE_SHM", "1");
+            }
+            if std::env::var_os("__NV_DISABLE_EXPLICIT_SYNC").is_none() {
+                std::env::set_var("__NV_DISABLE_EXPLICIT_SYNC", "1");
+            }
         }
     }
     // helper modes of the same executable (never open a window)

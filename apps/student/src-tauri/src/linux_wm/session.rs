@@ -393,6 +393,10 @@ pub fn preserved_session_env_for_sudo() -> Vec<String> {
     let uid = current_euid();
     if uid != 0 {
         vars.push(format!("PLCGUARD_REAL_UID={uid}"));
+        let pulse = format!("/run/user/{uid}/pulse/native");
+        if Path::new(&pulse).exists() {
+            vars.push(format!("PULSE_SERVER=unix:{pulse}"));
+        }
     }
     vars
 }

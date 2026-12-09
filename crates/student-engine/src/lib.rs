@@ -286,7 +286,7 @@ impl Shared {
                 }
             }
             TaPayload::ClearOverlay { cmd_id, student_id, ts_ms } => {
-                if (now_ms() - ts_ms).abs() > 10 * 60 * 1000 {
+                if (now_ms() - ts_ms).abs() > 48 * 3600 * 1000 {
                     return;
                 }
                 if student_id.as_deref().map_or(false, |s| s != self.cfg.student_id) {
@@ -297,13 +297,13 @@ impl Shared {
                 }
             }
             TaPayload::OfflineGrant { cmd_id, student_id, allow, ts_ms } => {
-                if student_id == self.cfg.student_id && (now_ms() - ts_ms).abs() < 24 * 3600 * 1000 && self.seen_cmds.lock().unwrap_or_else(|e| e.into_inner()).insert(cmd_id) {
+                if student_id == self.cfg.student_id && (now_ms() - ts_ms).abs() < 48 * 3600 * 1000 && self.seen_cmds.lock().unwrap_or_else(|e| e.into_inner()).insert(cmd_id) {
                     self.update_ui(|u| u.offline_allowed = allow);
                 }
             }
             TaPayload::Signal { cmd_id, student_id, notify, image, blue_border, sound, ts_ms } => {
                 let for_me = student_id.is_empty() || student_id == "*" || student_id == self.cfg.student_id;
-                if for_me && (now_ms() - ts_ms).abs() < 10 * 60 * 1000 && self.seen_cmds.lock().unwrap_or_else(|e| e.into_inner()).insert(cmd_id.clone()) {
+                if for_me && (now_ms() - ts_ms).abs() < 48 * 3600 * 1000 && self.seen_cmds.lock().unwrap_or_else(|e| e.into_inner()).insert(cmd_id.clone()) {
                     self.update_ui(|u| {
                         if let Some(b) = blue_border {
                             u.blue_border = b;
